@@ -1,0 +1,16 @@
+# Credentials & secrets
+accounts
+api-keys.env
+*.env
+frpc-ai.toml
+
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+
+# Logs & temporary files
+*.log
+.DS_Store
