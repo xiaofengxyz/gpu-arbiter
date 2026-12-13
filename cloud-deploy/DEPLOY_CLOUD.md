@@ -5,7 +5,7 @@
 
 最终生效入口：
 - **大模型（OpenAI 协议）**：`https://llm.zuotech.cn:38443/v1`（使用 `LLM_API_KEY`）
-- **本机 RTX 5060 ComfyUI**：`https://comfy1.zuotech.cn:38443`（使用 `COMFY_API_KEY`，自动避让 35B 大模型）
+- **本机 RTX 5060 ComfyUI**：`https://comfy1.zuotech.cn:38443`（与 `comfy2`/`comfy3` 统一由云端 Nginx 校验 `COMFY_API_KEY`，自动避让 35B 大模型）
 - **其他电脑 ComfyUI**：`https://comfy2.zuotech.cn:38443`、`https://comfy3.zuotech.cn:38443`（同一把 `COMFY_API_KEY`，由云端 Nginx 直接鉴权，电脑端只需跑裸 `frpc`）
 
 ---
@@ -32,7 +32,7 @@ systemctl enable --now nginx
 
 # 2) 验证本机 pc1 的两条 FRP 隧道已连通
 curl -s http://127.0.0.1:38451/health && echo ""
-curl -s http://127.0.0.1:38452/health && echo ""
+curl -s http://127.0.0.1:38452/system_stats | head -c 200 && echo ""
 
 # 3) 安装 acme.sh 并用 DNS-01 签发 *.zuotech.cn 免费泛域名证书（不用 80/443）
 curl https://get.acme.sh | sh -s email=your@zuotech.cn

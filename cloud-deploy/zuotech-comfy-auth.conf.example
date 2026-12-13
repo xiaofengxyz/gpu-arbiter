@@ -1,6 +1,6 @@
 # /etc/nginx/zuotech-comfy-auth.conf  (chmod 600, root:root)
 # Replace REPLACE_WITH_COMFY_API_KEY with COMFY_API_KEY from your local api-keys.env.
-# Protects comfy2 / comfy3 / comfyN (Windows/Linux workers that run plain frpc without local gateway).
+# Protects comfy1 / comfy2 / comfy3 / comfyN (unified cloud Nginx auth for all ComfyUI workers).
 
 map $http_authorization $comfy_auth_bearer {
     default 0;
