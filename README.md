@@ -4,6 +4,24 @@
 > 适用主机：Ubuntu 22.04 / Intel i7-14700F / 32GB RAM（31 GiB） / NVIDIA GeForce RTX 5060 8GB（Blackwell `sm_120`，Driver `580.196.07`，CUDA 13.0） / NVMe SSD  
 > 部署根目录：`/home/zuo/workplace/gpu-arbiter`
 
+## 升级到仲裁协议 v2
+
+**Hook 和仲裁器必须配套更新。** 旧 Hook 遇到申请失败仍会继续执行。升级前暂停提交，确认 ComfyUI 队列已清空、没有生成中的 LLM 请求，再停止网关和 ComfyUI。已同步 Hook 的机器可跳过 `install`。仅更新 Python 文件时无需替换 systemd 单元。
+
+```bash
+cd /home/zuo/workplace/gpu-arbiter
+systemctl --user stop gpu-gateway.service comfyui.service
+install -Dm644 comfyui_hook/gpu_arbiter_hook/__init__.py ../Comfyui/ComfyUI/custom_nodes/gpu_arbiter_hook/__init__.py
+systemctl --user restart gpu-arbiter.service
+systemctl --user start comfyui.service
+```
+
+等 ComfyUI 初始化完成后，检查 `GET http://127.0.0.1:8188/gpu_arbiter/state` 能返回 `instance`，以及 `GET http://127.0.0.1:8081/arbiter/status` 中 `awaiting_sync` 为 `false`。如果 Hook 先启动，第一次申请也会自动同步。确认后执行 `systemctl --user start gpu-gateway.service`。如需回滚，停服后同时恢复旧版仲裁器、网关和 Hook。
+
+本地用户服务模板见 `deploy/local/`，使用 `%h/workplace` 目录结构。新机器需准备 ComfyUI 的 `start.sh`、虚拟环境、模型预设及网关环境文件。网关和仲裁器共享 `proxy_io.py`。依赖见 `requirements.txt`，测试使用 Python 3.11+，在仓库根目录运行 `../Comfyui/.venv/bin/python -B -m unittest discover -s tests -q`，不加载模型。
+
+`LLM_MAX_REQUESTS` 默认 16，包含上传、等待和推理中的请求，超额返回 429。每个请求体最多 256 MiB，超过 1 MiB 的排队请求使用临时文件，默认上限下应预留约 4 GiB 临时空间。网关和云端池分块转发图片和遮罩上传。
+
 ---
 
 ## 一、整体架构与端口规划
@@ -36,7 +54,7 @@
 | 位置 | 端口 | 服务 | 暴露范围 | 说明 |
 | :--- | :---: | :--- | :--- | :--- |
 | 本机 | `18082` | `llama-router.service` | 仅 `127.0.0.1` | `llama-server` Router 模式（内部端口，不直连） |
-| 本机 | `8081` | `gpu-arbiter.service` | 本机/局域网 | 大模型 WebUI & GPU 互斥优先排队协调器 |
+| 本机 | `8081` | `gpu-arbiter.service` | 仅 `127.0.0.1` | 大模型 WebUI & GPU 互斥优先排队协调器 |
 | 本机 | `8188` | `comfyui.service` | 仅 `127.0.0.1` | ComfyUI H3（已挂载 `gpu_arbiter_hook` 队列钩子） |
 | 本机 | `8082` | `gpu-gateway.service` | 仅 `127.0.0.1` | LLM 专属 API-Key 网关（拒绝 ComfyUI 与 `/arbiter/*`） |
 | 本机 | `8083` | `gpu-gateway.service` | 仅 `127.0.0.1` | ComfyUI 专属原生根路径 API-Key 网关（含 `/arbiter_hint`） |
@@ -126,7 +144,7 @@
 
 | 文件 / 服务 | 路径 | 职责 |
 | :--- | :--- | :--- |
-| 模型预设 | `/home/zuo/workplace/gpu-arbiter/models.ini` | 定义 `Qwen4-35B-A3B`（档位 1）、`Qwen4-35B-A3B-Fast`（档位 2）、`Qwen3.6-35B-A3B` |
+| 模型预设 | `/home/zuo/workplace/gpu-arbiter/models.ini` | 定义 `Qwen4-35B-A3B`（64K 全能+MTP）、`Qwen4-35B-A3B-Fast`（16K 极速+MTP）、`Qwen4-35B-A3B-Code`（64K 纯文本+MTP）、`Qwen3.6-35B-A3B` |
 | GPU 调度器 | `/home/zuo/workplace/gpu-arbiter/arbiter.py` | 大模型反代 + ComfyUI 互斥优先排队调度 |
 | 双端口网关 | `/home/zuo/workplace/gpu-arbiter/gateway.py` | `:8082` LLM 网关 + `:8083` ComfyUI 原生根路径网关（独立 API Key + 可选 TLS） |
 | 密钥文件 | `/home/zuo/workplace/gpu-arbiter/api-keys.env` | `chmod 600`，保存 `LLM_API_KEY` 与 `COMFY_API_KEY` |
@@ -173,9 +191,10 @@ journalctl --user -u frpc-ai.service -n 30 --no-pager
    - 不打断正在执行的第 1 个任务；第 1 个任务一结束，钩子收到 `unload: true`，立即卸载 ComfyUI 模型并暂停第 2~N 个任务，把 GPU 让给大模型；
    - 大模型 3 秒热重载并回复；回复完成后因检测到 ComfyUI 仍有排队任务，进入 **30 秒追问保护窗（`LLM_GRACE_SECONDS=30`）**；
    - 30 秒内若有追问则重置倒计时继续聊；30 秒无新消息后自动卸载大模型并自动续跑 ComfyUI 剩余任务。
-4. **安全降级**：若 `gpu-arbiter.service` 未启动，ComfyUI 钩子自动降级直通，不影响 ComfyUI 正常使用；ComfyUI 重启时自动发 `/arbiter/comfy/reset` 防死锁。
+4. **失败处理**。仲裁器不可达或无法确认 LLM 已卸载时，Hook 将当前任务记为失败，恢复后需重新提交。仲裁器首次接收 LLM 请求时，如尚未收到 Hook 注册，会查询 Hook 状态；无法确认时返回 503（如需在手动停掉 ComfyUI 时仍仅运行大模型，可设 `ARBITER_SYNC_ON_START=0`）。ComfyUI 重启后，上一实例等待中的申请失效。每个任务领取独立 `lease_id`，15 秒内未确认领取的预约自动失效。已确认执行的任务不因超时被抢占。
+5. **卸载确认**。模型保温期间的交接由 Hook 在执行线程处理。卸载失败或 60 秒未收到完成确认时，状态进入 `comfy_error`，下次申请会重新确认卸载。若释放请求本身一直未送达，先核对 ComfyUI 队列与日志，确认无正在运行的工作流后再重启 ComfyUI 重新注册。`LLM_GRACE_SECONDS=0` 可关闭追问等待。
 
-### 4.3 已通过的全链路测试
+### 4.3 历史全链路实测（协议 v2 升级前）
 - 测试 1：首次聊天加载 `Qwen4-35B-A3B`（4986 MiB VRAM），回复后常驻不卸载。
 - 测试 2：提交 ComfyUI 任务 → 自动卸载大模型 → 执行完成 → ComfyUI 自动卸载（显存回落 1047 MiB）。
 - 测试 3：排入 ComfyUI 任务 1、2 → 任务 1 运行期间发消息给大模型 → 实际完成顺序 `['comfy_task1_done', 'llm_done', 'comfy_task2_done']`（大模型插队耗时 3.14s，经过 30s 追问窗后自动续跑任务 2，完毕后显存回落 1056 MiB）。
@@ -209,7 +228,7 @@ journalctl --user -u frpc-ai.service -n 30 --no-pager
 - **大模型（OpenAI 兼容，适用于 Cherry Studio / ChatBox / Cursor / Python SDK）**：
   - Base URL：`https://llm.zuotech.cn:38443/v1`
   - API Key：`LLM_API_KEY`（见 `api-keys.env`）
-  - Model：`Qwen4-35B-A3B`（默认省显存档）、`Qwen4-35B-A3B-Fast`（极速档）、`Qwen3.6-35B-A3B`
+  - Model：`Qwen4-35B-A3B`（默认 64K 全能+MTP）、`Qwen4-35B-A3B-Fast`（16K 极速+MTP）、`Qwen4-35B-A3B-Code`（64K 纯文本+MTP）、`Qwen3.6-35B-A3B`
   ```bash
   curl "https://llm.zuotech.cn:38443/v1/chat/completions" \
     -H "Authorization: Bearer <LLM_API_KEY>" \

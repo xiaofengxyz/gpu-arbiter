@@ -21,6 +21,8 @@ from urllib.parse import urlencode
 import aiohttp
 from aiohttp import WSMsgType, web
 
+from proxy_io import streaming_body
+
 logging.basicConfig(
     level=logging.INFO,
     format="%(asctime)s [gpu-gateway] %(levelname)s %(message)s",
@@ -141,19 +143,21 @@ async def _proxy_http(
         ("?" + request.query_string) if request.query_string else ""
     )
     target_url = f"{upstream_base}{upstream_path}{qs}"
-    body = await request.read()
+    body = streaming_body(request)
     fwd_headers = {
         k: v for k, v in request.headers.items() if k.lower() not in HOP_BY_HOP
     }
     timeout = aiohttp.ClientTimeout(total=None, connect=30, sock_read=None)
-    async with session.request(
-        request.method,
-        target_url,
-        headers=fwd_headers,
-        data=body if body else None,
-        timeout=timeout,
-        allow_redirects=False,
-    ) as upstream:
+    try:
+        upstream = await session.request(
+            request.method, target_url, headers=fwd_headers, data=body,
+            timeout=timeout, allow_redirects=False,
+        )
+    except aiohttp.ClientError as exc:
+        if isinstance(exc.__cause__, web.HTTPRequestEntityTooLarge):
+            raise exc.__cause__
+        raise web.HTTPBadGateway(text="Upstream unavailable") from exc
+    async with upstream:
         resp_headers = {
             k: v for k, v in upstream.headers.items() if k.lower() not in HOP_BY_HOP
         }
@@ -325,8 +329,8 @@ async def run_servers():
     comfy_app["session"] = session
     comfy_app.router.add_route("*", "/{tail:.*}", handle_comfy)
 
-    llm_runner = web.AppRunner(llm_app, access_log=None)
-    comfy_runner = web.AppRunner(comfy_app, access_log=None)
+    llm_runner = web.AppRunner(llm_app, access_log=None, handler_cancellation=True)
+    comfy_runner = web.AppRunner(comfy_app, access_log=None, handler_cancellation=True)
     await llm_runner.setup()
     await comfy_runner.setup()
 

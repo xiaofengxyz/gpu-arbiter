@@ -89,7 +89,7 @@ class BoundedMap(OrderedDict):
         super().__init__()
         self.maxsize = maxsize
 
-    def put(self, key: str, value: str):
+    def put(self, key, value):
         if key in self:
             self.move_to_end(key)
         self[key] = value
@@ -154,6 +154,31 @@ class ComfyPool:
         self.prompt_to_node = BoundedMap(5000)
         self.client_to_node = BoundedMap(2000)
         self.file_to_node = BoundedMap(5000)
+        self.prompt_to_session = BoundedMap(5000)
+
+    def remember_file(self, info, node, session_id=None, pid=None):
+        name = info.get('filename') or info.get('name')
+        if not name:
+            return
+        key = (info.get('type', 'output'), info.get('subfolder', ''), name)
+        for scope in [('prompt', pid), ('session', session_id), ('global', '*')]:
+            if scope[1]:
+                scoped = (scope, key)
+                self.file_to_node.put(scoped, self.file_to_node.get(scoped, set()) | {node.name})
+
+    def remember_history(self, pid, history, node, session_id):
+        self.prompt_to_node.put(pid, node.name)
+        session_id = self.prompt_to_session.get(pid) or session_id
+        if session_id:
+            self.client_to_node.put(session_id, node.name)
+        for output in history.get('outputs', {}).values():
+            if not isinstance(output, dict):
+                continue
+            for entries in output.values():
+                if isinstance(entries, list):
+                    for item in entries:
+                        if isinstance(item, dict) and item.get('filename'):
+                            self.remember_file(item, node, session_id, pid)
 
     async def probe_one(self, node: ComfyNode):
         timeout = aiohttp.ClientTimeout(total=3.0)
@@ -177,6 +202,9 @@ class ComfyPool:
                 node.vram_free_mb = int(devs[0]["vram_free"] // (1024 * 1024))
             node.queue_running = len(q.get("queue_running", []))
             node.queue_pending = len(q.get("queue_pending", []))
+            for item in q.get('queue_running', []) + q.get('queue_pending', []):
+                if isinstance(item, list) and len(item) >= 2:
+                    self.prompt_to_node.put(str(item[1]), node.name)
 
             # Optional LLM arbiter hint (present on nodes sharing GPU with 35B LLM)
             try:
@@ -228,8 +256,7 @@ class ComfyPool:
         # 2. Sticky client/session affinity (e.g. uploaded image -> submit prompt -> ws)
         if client_id and client_id in self.client_to_node:
             n = self.nodes.get(self.client_to_node[client_id])
-            if n and n.online and (not tag or tag in n.tags):
-                return n
+            return n if n and n.online and (not tag or tag in n.tags) else None
 
         # 3. Auto-select online node matching optional tag with lowest load score
         candidates = [
@@ -264,7 +291,7 @@ def _extract_key(request: web.Request, allow_query: bool) -> str:
 
 
 def _strip_pool_query(request: web.Request) -> str:
-    skip = {"api_key", "node", "tag"}
+    skip = {"api_key", "node", "tag", "prompt_id"}
     pairs = [(k, v) for k, v in request.query.items() if k not in skip]
     return ("?" + urlencode(pairs)) if pairs else ""
 
@@ -276,7 +303,8 @@ async def _forward_http(
 ) -> web.StreamResponse:
     session: aiohttp.ClientSession = request.app["session"]
     qs = _strip_pool_query(request)
-    target_url = f"{node.url}{request.path}{qs}"
+    path = request.path[4:] if request.path.startswith('/api/') else request.path
+    target_url = f"{node.url}{path}{qs}"
     if body is None:
         body = await request.read()
     headers = {
@@ -403,7 +431,7 @@ async def handle_all(request: web.Request) -> web.StreamResponse:
         client_id = session_id
         try:
             payload = json.loads(body.decode("utf-8"))
-            if isinstance(payload, dict) and payload.get("client_id"):
+            if not session_id and isinstance(payload, dict) and payload.get("client_id"):
                 client_id = str(payload["client_id"])
         except Exception:
             payload = None
@@ -434,6 +462,9 @@ async def handle_all(request: web.Request) -> web.StreamResponse:
                         pool.prompt_to_node.put(pid, node.name)
                         if client_id:
                             pool.client_to_node.put(client_id, node.name)
+                            pool.prompt_to_session.put(pid, client_id)
+                        if isinstance(payload, dict) and payload.get('client_id'):
+                            pool.client_to_node.put(str(payload['client_id']), node.name)
                         node.queue_pending += 1
                         log.info("Dispatched prompt %s -> %s (tag=%s)", pid[:8], node.name, tag)
                 except Exception:
@@ -447,14 +478,12 @@ async def handle_all(request: web.Request) -> web.StreamResponse:
     m_hist = re.match(r"^/history/([^/]+)$", path)
     if request.method == "GET" and m_hist:
         pid = m_hist.group(1)
-        mapped = pool.prompt_to_node.get(pid)
-        node = pool.select_node(explicit_node=explicit_node or mapped)
-        if node:
-            return await _forward_http(request, node)
-        # Fallback: check all online nodes in case pool restarted
-        for n in pool.nodes.values():
-            if not n.online:
-                continue
+        target = explicit_node or pool.prompt_to_node.get(pid)
+        candidates = [n for n in pool.nodes.values() if n.online and (not target or n.name == target)]
+        if not candidates:
+            raise web.HTTPServiceUnavailable(text="History node offline", headers=_cors())
+        failed = False
+        for n in candidates:
             try:
                 async with request.app["session"].get(
                     f"{n.url}/history/{pid}",
@@ -463,14 +492,35 @@ async def handle_all(request: web.Request) -> web.StreamResponse:
                 ) as up:
                     if up.status == 200:
                         data = await up.json()
-                        if pid in data:
-                            pool.prompt_to_node.put(pid, n.name)
+                        if isinstance(data.get(pid), dict):
+                            pool.remember_history(pid, data[pid], n, session_id)
                             rh = _cors()
                             rh["X-Comfy-Node"] = n.name
                             return web.json_response(data, headers=rh)
-            except Exception:
-                pass
+                    elif up.status != 404:
+                        failed = True
+            except (aiohttp.ClientError, asyncio.TimeoutError, ValueError):
+                failed = True
+        if failed:
+            raise web.HTTPBadGateway(text="History lookup incomplete", headers=_cors())
         return web.json_response({}, headers=_cors())
+
+    if request.method == 'POST' and path == '/interrupt':
+        body = await request.read()
+        try:
+            payload = json.loads(body or b'{}')
+        except ValueError as exc:
+            raise web.HTTPBadRequest(text='Invalid interrupt payload', headers=_cors()) from exc
+        if not isinstance(payload, dict):
+            raise web.HTTPBadRequest(text='Expected object', headers=_cors())
+        pid = payload.get('prompt_id')
+        target = explicit_node or (pool.prompt_to_node.get(str(pid)) if pid else pool.client_to_node.get(session_id))
+        if not target:
+            raise web.HTTPConflict(text='Unknown task, specify X-Comfy-Node', headers=_cors())
+        node = pool.select_node(explicit_node=target)
+        if not node:
+            raise web.HTTPServiceUnavailable(text='Task node offline', headers=_cors())
+        return await _forward_http(request, node, body)
 
     # 3. POST /upload/image or /upload/mask -> pin session/filename to node
     if request.method == "POST" and path.startswith("/upload/"):
@@ -481,23 +531,40 @@ async def handle_all(request: web.Request) -> web.StreamResponse:
                 status=503,
                 headers=_cors(),
             )
-        body = await request.read()
+        if request.content_length and request.content_length > request.client_max_size:
+            raise web.HTTPRequestEntityTooLarge(max_size=request.client_max_size, actual_size=request.content_length)
+
+        async def upload_chunks():
+            total = 0
+            async for chunk in request.content.iter_chunked(65536):
+                total += len(chunk)
+                if total > request.client_max_size:
+                    raise web.HTTPRequestEntityTooLarge(max_size=request.client_max_size, actual_size=total)
+                yield chunk
+
         headers = {
             k: v for k, v in request.headers.items() if k.lower() not in HOP_BY_HOP
         }
         headers.update(node.auth_headers())
-        async with request.app["session"].post(
-            f"{node.url}{path}",
-            headers=headers,
-            data=body,
-            timeout=aiohttp.ClientTimeout(total=120),
-        ) as up:
+        try:
+            up = await request.app["session"].post(
+                f"{node.url}{path}",
+                headers=headers,
+                data=upload_chunks(),
+                timeout=aiohttp.ClientTimeout(total=120),
+            )
+        except aiohttp.ClientError as exc:
+            if isinstance(exc.__cause__, web.HTTPRequestEntityTooLarge):
+                raise exc.__cause__
+            raise web.HTTPBadGateway(text="Upload upstream unavailable", headers=_cors()) from exc
+        async with up:
             resp_body = await up.read()
             if up.status == 200:
                 try:
                     info = json.loads(resp_body.decode("utf-8"))
                     if info.get("name"):
-                        pool.file_to_node.put(info["name"], node.name)
+                        info.setdefault('type', 'input')
+                        pool.remember_file(info, node, session_id)
                     if session_id:
                         pool.client_to_node.put(session_id, node.name)
                 except Exception:
@@ -509,39 +576,31 @@ async def handle_all(request: web.Request) -> web.StreamResponse:
 
     # 4. GET /view or /viewvideo -> stream image/video from pinned/online node
     if request.method == "GET" and path in ("/view", "/viewvideo", "/vhs/viewvideo"):
-        fname = request.query.get("filename", "")
-        hint_node = explicit_node or pool.file_to_node.get(fname)
-        candidates = []
-        if hint_node and hint_node in pool.nodes and pool.nodes[hint_node].online:
-            candidates.append(pool.nodes[hint_node])
-        for n in pool.nodes.values():
-            if n.online and n not in candidates:
-                candidates.append(n)
-        qs = _strip_pool_query(request)
-        for n in candidates:
-            async with request.app["session"].get(
-                f"{n.url}{path}{qs}",
-                headers=n.auth_headers(),
-                timeout=aiohttp.ClientTimeout(total=None, connect=20, sock_read=300),
-            ) as up:
-                if up.status == 200:
-                    rh = _cors()
-                    rh["X-Comfy-Node"] = n.name
-                    for hk in ("Content-Type", "Content-Length", "Content-Disposition", "Accept-Ranges", "Content-Range"):
-                        if hk in up.headers:
-                            rh[hk] = up.headers[hk]
-                    resp = web.StreamResponse(status=up.status, headers=rh)
-                    await resp.prepare(request)
-                    async for chunk in up.content.iter_any():
-                        if chunk:
-                            await resp.write(chunk)
-                    await resp.write_eof()
-                    return resp
-        return web.json_response(
-            {"error": {"message": "File not found on any online node"}},
-            status=404,
-            headers=_cors(),
-        )
+        pid = request.query.get('prompt_id')
+        key = (request.query.get('type', 'output'), request.query.get('subfolder', ''),
+               request.query.get('filename', ''))
+        target = explicit_node or pool.prompt_to_node.get(pid)
+        if not target:
+            for scope in [('prompt', pid), ('session', session_id), ('global', '*')]:
+                if not scope[1]:
+                    continue
+                matches = pool.file_to_node.get((scope, key), set())
+                if len(matches) > 1:
+                    raise web.HTTPConflict(text='Ambiguous file, specify X-Comfy-Node', headers=_cors())
+                target = next(iter(matches), None)
+                if scope[0] == 'session':
+                    target = target or pool.client_to_node.get(session_id)
+                # Never silently downgrade an unknown task/session to a global filename.
+                if target or scope[0] in ('prompt', 'session'):
+                    break
+        if not target and len(pool.nodes) == 1:
+            target = next(iter(pool.nodes))
+        if not target:
+            raise web.HTTPConflict(text='Unknown file, specify X-Comfy-Node or query history', headers=_cors())
+        node = pool.select_node(explicit_node=target)
+        if not node:
+            raise web.HTTPServiceUnavailable(text='File node offline', headers=_cors())
+        return await _forward_http(request, node)
 
     # 5. WebSocket /ws -> pin clientId to selected online node
     if is_ws:
@@ -597,7 +656,13 @@ async def create_app() -> web.Application:
 
 def main():
     log.info("Starting ComfyUI Pool Dispatcher on %s:%d (nodes=%s)", POOL_HOST, POOL_PORT, NODES_FILE)
-    web.run_app(create_app(), host=POOL_HOST, port=POOL_PORT, access_log=None)
+    web.run_app(
+        create_app(),
+        host=POOL_HOST,
+        port=POOL_PORT,
+        access_log=None,
+        handler_cancellation=True,
+    )
 
 
 if __name__ == "__main__":

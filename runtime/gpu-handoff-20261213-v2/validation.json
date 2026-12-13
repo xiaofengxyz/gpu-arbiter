@@ -1,0 +1,28 @@
+{
+  "task": "GPU handoff v2, bounded proxy uploads and multi-node affinity",
+  "scope": ["arbiter.py", "gateway.py", "proxy_io.py", "comfyui_hook/gpu_arbiter_hook/__init__.py", "../Comfyui/ComfyUI/custom_nodes/gpu_arbiter_hook/__init__.py", "cloud-deploy/comfy_pool.py", "tests", "deploy/local", "requirements.txt", "README.md", "cloud-deploy/DEPLOY_CLOUD.md"],
+  "evidence_read": ["README.md", "../Comfyui/ComfyUI/main.py", "../Comfyui/ComfyUI/execution.py", "../Comfyui/ComfyUI/server.py", "../Comfyui/ComfyUI/comfy/model_management.py", "../llama.cpp/tools/server/server.cpp", "../llama.cpp/tools/server/server-models.cpp"],
+  "reproduction_before": {
+    "command": "../Comfyui/.venv/bin/python -B -m unittest discover -s tests -q",
+    "original_cases": 6,
+    "failures": 5,
+    "timeouts": 1,
+    "cases": ["list_failure", "unload_failure", "still_loaded", "cancel_during_unload", "reset", "zero_grace"]
+  },
+  "verification_after": {
+    "command": "../Comfyui/.venv/bin/python -B -m unittest discover -s tests -q",
+    "passed": 29,
+    "failed": 0,
+    "skipped": 0,
+    "groups": {"arbiter": 13, "hook": 7, "pool": 5, "proxy": 4},
+    "environment": "Python 3.13.15, aiohttp 3.14.5, loopback HTTP and simulated model operations"
+  },
+  "checks": [
+    {"command": "git diff --check", "exit_code": 0},
+    {"command": "cmp comfyui_hook/gpu_arbiter_hook/__init__.py ../Comfyui/ComfyUI/custom_nodes/gpu_arbiter_hook/__init__.py", "exit_code": 0},
+    {"command": "systemd-analyze --user verify deploy/local/*.service", "exit_code": 1, "reason": "No runtime directory in shell environment"},
+    {"command": "XDG_RUNTIME_DIR=/run/user/1000 systemd-analyze --user verify deploy/local/*.service", "exit_code": 0}
+  ],
+  "not_verified": ["physical GPU memory and model unloading", "live ComfyUI and llama-server workflow", "deployed cloud services", "production load and memory peaks"],
+  "preserved": ["Running services and installed systemd units unchanged", "Previous hook copied to ../Comfyui/ComfyUI/custom_nodes/gpu_arbiter_hook/__init__.py.v1-20261213.bak and compared before replacement"]
+}

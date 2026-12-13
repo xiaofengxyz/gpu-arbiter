@@ -133,3 +133,5 @@ curl https://comfy1.zuotech.cn:38443/system_stats -H "Authorization: Bearer <你
      - 指定具体机器：加请求头 `X-Comfy-Node: pc1`
      - 图生图/图生视频会话绑定：上传与提交带上相同 `X-Comfy-Session: <会话ID>`
      - 实时查看各电脑状态：`GET https://comfy.zuotech.cn:38443/pool/status`
+
+调度池重启后，会从队列探测和 `GET /history/{prompt_id}` 重建任务归属。请求 `/interrupt` 时提交 `prompt_id`，归属不明时可显式指定 `X-Comfy-Node`。读取图片或视频时建议带 `?prompt_id=...` 或原会话头。文件按类型、子目录和文件名匹配，无法确定归属或同名冲突时返回 409。指定节点离线时返回 503，文件不存在时保留该节点的 404，不切换到其他电脑读取同名文件。
