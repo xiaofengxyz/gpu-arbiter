@@ -3,6 +3,10 @@ accounts
 api-keys.env
 *.env
 frpc-ai.toml
+frpc-*.toml
+
+# Local FRP binaries & logs
+frp/
 
 # Python
 __pycache__/
