@@ -1,7 +1,13 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-COMFY_UNIT="${COMFY_UNIT:-comfyui-local.service}"
+if [ -z "${COMFY_UNIT:-}" ]; then
+  if systemctl --user list-unit-files comfyui.service 2>/dev/null | grep -q '^comfyui\.service'; then
+    COMFY_UNIT="comfyui.service"
+  else
+    COMFY_UNIT="comfyui-local.service"
+  fi
+fi
 TELA_UNIT="${TELA_UNIT:-tela-serve.service}"
 COMFY_URL="${COMFY_URL:-http://127.0.0.1:8188}"
 TELA_URL="${TELA_URL:-http://127.0.0.1:8080}"
@@ -63,7 +69,13 @@ wait_tela_ready() {
 
 show_status() {
   echo "=== systemd --user services ==="
-  for u in "$COMFY_UNIT" "$TELA_UNIT" frpc-comfy.service; do
+  local extra_units=()
+  for candidate in gpu-arbiter.service frpc-ai.service frpc-comfy.service; do
+    if systemctl --user list-unit-files "$candidate" 2>/dev/null | grep -q "^${candidate}"; then
+      extra_units+=("$candidate")
+    fi
+  done
+  for u in "$COMFY_UNIT" "$TELA_UNIT" "${extra_units[@]}"; do
     state="$(systemctl --user is-active "$u" 2>/dev/null || true)"
     printf "  %-24s %s\n" "$u" "${state:-unknown}"
   done

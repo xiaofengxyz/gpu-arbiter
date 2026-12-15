@@ -1,0 +1,22 @@
+[Unit]
+Description=tela persistent HTTP inference server (PC1, 127.0.0.1:8080)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=%h/workplace/gpu-arbiter
+Environment=TELA_LISTEN=127.0.0.1:8080
+Environment=TELA_MODELS=%h/workplace/Comfyui/ComfyUI/models
+Environment=TELA_SPILL_DIR=%h/workplace/tela-spill
+Environment=TELA_WORK_DIR=%h/workplace/tela-work
+Environment=TELA_VRAM_BUDGET=6500mb
+Environment=TELA_RAM_BUDGET=24gb
+ExecStart=%h/workplace/gpu-arbiter/scripts/start_tela_serve.sh
+Restart=on-failure
+RestartSec=10
+NoNewPrivileges=true
+UMask=0077
+
+[Install]
+WantedBy=default.target

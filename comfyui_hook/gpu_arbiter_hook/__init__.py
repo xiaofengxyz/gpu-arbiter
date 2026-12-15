@@ -16,6 +16,8 @@ NODE_CLASS_MAPPINGS = {}
 NODE_DISPLAY_NAME_MAPPINGS = {}
 log = logging.getLogger("gpu_arbiter_hook")
 ARBITER_URL = os.environ.get("GPU_ARBITER_URL", "http://127.0.0.1:8081").rstrip("/")
+TELA_URL = os.environ.get("TELA_UPSTREAM", "http://127.0.0.1:8080").rstrip("/")
+TELA_RENDER_NODES = frozenset({"TelaVideoRender", "TelaImageRender"})
 INSTANCE = time.monotonic_ns()
 _worker = None
 _warm = None
@@ -34,6 +36,32 @@ def _unload():
         torch.cuda.ipc_collect()
     if any(model.current_loaded_device().type != 'cpu' for model in mm.loaded_models()):
         raise RuntimeError("ComfyUI GPU models remain loaded")
+
+
+def _uses_tela(prompt):
+    if not isinstance(prompt, dict):
+        return False
+    return any(
+        isinstance(node, dict) and node.get("class_type") in TELA_RENDER_NODES
+        for node in prompt.values()
+    )
+
+
+async def _free_tela(session):
+    if not TELA_URL:
+        return
+    try:
+        async with session.post(
+            f"{TELA_URL}/free",
+            timeout=aiohttp.ClientTimeout(total=5, connect=2),
+        ) as resp:
+            if resp.status == 200:
+                log.info("Released tela VRAM via %s/free before native ComfyUI run", TELA_URL)
+            else:
+                log.warning("tela /free returned HTTP %d", resp.status)
+    except Exception:
+        # tela-serve is optional; ignore when not running.
+        pass
 
 
 async def _free_warm(lease):
@@ -152,6 +180,12 @@ async def execute(self, prompt, prompt_id, extra_data=None, execute_outputs=None
             return run
 
         _warm = None
+        if _uses_tela(prompt):
+            # Free any warm ComfyUI models before handing GPU work to tela-serve.
+            _unload()
+        else:
+            # Park tela-serve VRAM before native ComfyUI loads models.
+            await _free_tela(session)
         try:
             return await _original(self, prompt, prompt_id, extra_data,
                                    [] if execute_outputs is None else execute_outputs)

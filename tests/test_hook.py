@@ -34,6 +34,7 @@ class HookTests(unittest.IsolatedAsyncioTestCase):
         with patch.dict(sys.modules, modules):
             spec.loader.exec_module(self.hook)
         self.hook.ARBITER_URL = str(self.client.make_url('/')).rstrip('/')
+        self.hook.TELA_URL = ''
         self.ps.app.add_routes(self.ps.routes)
         upstream = await self.enterAsyncContext(TestServer(self.ps.app))
         self.enterContext(patch.object(arbiter, 'COMFY_UPSTREAM', str(upstream.make_url('/')).rstrip('/')))
@@ -112,3 +113,28 @@ class HookTests(unittest.IsolatedAsyncioTestCase):
                 await asyncio.sleep(0.001)
         await self.a.release_llm()
         self.assertFalse(self.a.comfy_active)
+
+    async def test_tela_and_native_cross_engine_handoff(self):
+        tela_freed = []
+        tela_app = web.Application()
+        async def handle_free(request):
+            tela_freed.append(True)
+            return web.json_response({"ok": True})
+        tela_app.router.add_post('/free', handle_free)
+        tela_server = await self.enterAsyncContext(TestServer(tela_app))
+        self.hook.TELA_URL = str(tela_server.make_url('/')).rstrip('/')
+
+        self.ps.prompt_queue.get_tasks_remaining.return_value = 2
+        tela_prompt = {"1": {"class_type": "TelaVideoRender", "inputs": {}}}
+        native_prompt = {"1": {"class_type": "UNETLoader", "inputs": {}}}
+
+        # 1. Tela prompt unloads any warm ComfyUI models and does not /free tela beforehand
+        await self.hook.execute(self.executor, tela_prompt, 't1')
+        self.mm.unload_all_models.assert_called_once()
+        self.assertEqual(len(tela_freed), 0)
+
+        # 2. Native ComfyUI prompt parks tela VRAM via POST /free beforehand
+        self.mm.unload_all_models.reset_mock()
+        await self.hook.execute(self.executor, native_prompt, 'n1')
+        self.mm.unload_all_models.assert_not_called()
+        self.assertEqual(len(tela_freed), 1)
