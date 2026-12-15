@@ -1,0 +1,22 @@
+[Unit]
+Description=tela persistent HTTP inference server (127.0.0.1:8080)
+After=network-online.target media-zuo-nvme0n1p7.mount
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=/media/zuo/nvme0n1p7/workplace/gpu-arbiter
+Environment=TELA_LISTEN=127.0.0.1:8080
+Environment=TELA_MODELS=/media/zuo/nvme0n1p7/workplace/ComfyUI/ComfyUi-aki/models
+Environment=TELA_SPILL_DIR=/media/zuo/nvme0n1p7/tela-spill
+Environment=TELA_WORK_DIR=/media/zuo/nvme0n1p7/tela-work
+Environment=TELA_VRAM_BUDGET=6000mb
+Environment=TELA_RAM_BUDGET=10gb
+ExecStart=/media/zuo/nvme0n1p7/workplace/gpu-arbiter/scripts/start_tela_serve.sh
+Restart=on-failure
+RestartSec=10
+NoNewPrivileges=true
+UMask=0077
+
+[Install]
+WantedBy=default.target
