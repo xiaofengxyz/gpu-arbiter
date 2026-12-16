@@ -1,5 +1,11 @@
 # ComfyUI 与 Tela 部署审查及整改方案
 
+> **远端部署请先看[第二轮复核](#第二轮复核)和[按节点更新与验收](#按节点更新与验收)。** PC1、PC2 和云端仍待部署与验收。`36d05c9` 已提交第一轮的部分修复，运行中的服务不会随仓库更新自动加载新代码。第二轮另有阻断无人值守切换的问题，详见下文。
+
+## 第一轮审查原始记录
+
+以下第一至第五节保留当时的问题、复现方法、修复建议和回滚步骤，供仍运行旧版的节点对照。旧行号以 `3fde523` 为准；当前进度以文末复核表为准。
+
 审查日期为 2026-12-17，仓库基线为 `3fde523`。PC3 是本机。PC1、PC2 和云端依据仓库代码、服务模板和历史部署记录评估，未登录远程主机。下文的整改措施和验收项均待实施，审查期间未重启服务、重新渲染或清理文件。
 
 **PC3 可以保留现有 ComfyUI、Tela 和模型库。** 两种 H3 工作流都有实际成片。推广双引擎自动切换前，优先修复独立 Hook 的执行入口和 PC1 的租约释放逻辑。两项问题均已在隔离环境复现。
@@ -158,3 +164,116 @@
 2. PC2、PC3 恢复原有节点加载配置。确认没有在途推理后停止 Tela，重启 ComfyUI，切回原生工作流。若使用部署记录中的业务开关，将 `DRAMA_COMFYUI_USE_TELA` 恢复为 `false`，按业务端配置加载方式使其生效。保留共享模型和输出文件。
 3. PC1 按 [README 的仲裁协议升级说明](README.md#升级到仲裁协议-v2) 成套恢复兼容的仲裁器、网关与 Hook。确认 `/gpu_arbiter/state` 返回实例，`/arbiter/status` 中 `awaiting_sync=false`，并核实 GPU 状态。
 4. 先在单节点提交一条原生工作流，确认输出、任务历史与显存状态正常，再恢复该节点派单。
+
+## 第二轮复核
+
+2026-12-17，比较 `d49584b` 与 `36d05c9`。PC3 隔离测试通过 40/40 项，其中新增独立 Hook 入口测试 4 项、仲裁 Hook 异常收尾测试 4 项。PowerShell 5.1、当前 PowerShell 和 Bash 语法检查通过。后续提交 `1013a4c` 为 PowerShell 5.1 脚本补充 UTF-8 BOM。以下测试结果来自第二轮复核，未在 PC1、PC2 或云端执行。
+
+### 第一轮问题逐项复核
+
+| 原编号 | 仓库或 PC3 已核实的变化 | 仍需在目标机器完成 |
+| --- | --- | --- |
+| 01 | 独立 Hook 优先包装 `execute_async`，同步和异步入口回归通过 | PC2 核对实际导入路径和版本，重启后确认每条任务仅执行一次 |
+| 02 | PC1 仲裁 Hook 已将预交接纳入 `finally`；失败、取消和队列有后续任务时均测试了租约收尾 | PC1 更新实际安装副本，核实 `PromptRun` 兼容性及 LLM 恢复，见 R2-07 |
+| 03 | PC3 两个 Junction 均存在；独立 Hook 已指向本仓库 | 最近一次启动日志早于本次修改。待重启确认加载、双向切换和中断恢复 |
+| 04 | 已增加 Windows 配置、自检、启动和切换脚本；安装与下载脚本已改用共享配置 | PC3 先处理 R2-01，再验收启停、就绪检查和进程归属 |
+| 05 | Linux 脚本增加队列检查、就绪轮询和错误退出 | PC1、PC2 更新实际脚本，继续修复 R2-02、03、06、08 |
+| 06 | 默认 Nginx 模板已拆出 IP 证书配置 | 云端核对生效配置；默认与可选模板分别执行 `nginx -t`，见 R2-09 |
+| 07 | PC3 自检正确报告空闲内存 10.95 GiB，低于 14 GiB 告警线；仍有 2 个文件共 3.98 GiB | 按第一轮 07 分阶段观察，不将 `/free` 成功记作磁盘已清理 |
+| 08 | 单测和隔离复现有记录；PC3 两个接口检查时均未监听 | 仍需实机执行第五节清单，含 PC3 连续 5 条 124 帧测试 |
+
+### 第二轮新增问题与修改要求
+
+以下各项均待修复或验证。编号使用 `R2-` 前缀，避免与第一轮 01–08 混淆。优先修复 R2-01；在 R2-02 至 R2-06 验收前，暂停无人值守切换。测试脚本时使用虚拟进程和模拟服务，避免中断真实任务。
+
+#### R2-01 · P0 · Windows 停服可能误杀无关进程
+
+[switch_engine.ps1](scripts/switch_engine.ps1#L112) 按进程名和命令行片段匹配，再强制停止所有匹配进程。隔离测试中，其他项目的 `python.exe D:\unrelated\main.py` 和监听 `8900` 的另一套 Tela 均被选中。修复前不要在 PC3 执行 `tela` 或 `comfyui` 独占切换。
+
+启动时记录 PID、启动时间、可执行文件路径和配置端口。停止前重新核对端口归属与进程身份。遇到 PID 复用、身份不清或多个候选时中止，`-Force` 也不应绕过身份检查。先请求正常退出，等待超时后才考虑对已确认的实例强制停止。验收时同时放入同名程序、其他端口、过期 PID 和目标实例，只有目标实例可被选中。
+
+#### R2-02 · P1 · 两平台漏判 Tela 在途任务
+
+[Windows 状态解析](scripts/pc3_common.ps1#L159) 和 [Linux 状态解析](scripts/switch_engine.sh#L126) 查询 `busy`、`active_jobs`、`in_flight`、`running`。Tela v0.5.21 的 `native/apps/tela/serve/routes.cpp` 中，`handle_health` 返回 `jobs_queued` 和 `jobs_in_progress`。按实际结构模拟响应时，两端均曾将忙碌服务判为 `READY`。直连 Tela 的任务未必出现在 ComfyUI 队列中。
+
+两端都要读取并校验这两个非负整数。任一大于零即为 `BUSY`。只在两者为零且 `ready` 为布尔值 `true` 时判定空闲就绪。加入下列回归用例：
+
+| `/health` 模拟响应 | 期望 | 默认动作 |
+| --- | --- | --- |
+| `{"ready":true,"jobs_queued":0,"jobs_in_progress":1}` | `BUSY` | 拒绝释放或停服 |
+| `{"ready":true,"jobs_queued":2,"jobs_in_progress":0}` | `BUSY` | 保护排队任务 |
+| `{"ready":false,"jobs_queued":0,"jobs_in_progress":0}` | `STARTING` | 等待就绪，超时返回非零 |
+| `{"ready":true,"jobs_queued":0,"jobs_in_progress":0}` | `READY` | 继续检查其他引擎和仲裁器 |
+| 请求超时、HTTP 500、缺字段或类型错误 | `ERROR` | 保留现场并报告原因 |
+
+#### R2-03 · P1 · 探测失败时仍可能执行切换
+
+[PC3 探测函数](scripts/pc3_common.ps1#L121) 将两端的模拟超时都判为 `STOPPED`。[Windows 空闲检查](scripts/switch_engine.ps1#L68) 和 [Linux 停服前检查](scripts/switch_engine.sh#L215) 对 Tela 只拦截 `BUSY`，无法证明空闲时也可能继续。
+
+仅在已确认目标进程或服务不在运行、接口也未监听时报告 `STOPPED`。启动中应等待，异常应停止操作。模拟超时、HTTP 500、空响应和服务仍在启动，确认不会重复启动、释放显存或停止现有进程。
+
+#### R2-04 · P1 · Tela 释放失败后仍进入下一次推理
+
+模拟 `POST /free` 返回 500，[独立 Hook](comfyui_hook/tela_vram_handoff/__init__.py#L57) 和 [仲裁 Hook](comfyui_hook/gpu_arbiter_hook/__init__.py#L50) 都继续调用了原生执行器。[仲裁器切回 LLM](arbiter.py#L200) 也采用尽力释放策略，需同步调整。
+
+明确区分纯原生模式和共存模式。前者确认 Tela 未运行后可放行；后者遇到超时或 500 时限次重试，仍失败则报告交接失败，跳过本次渲染或 LLM 授权。结合 R2-05、07 处理任务收尾。验收首次失败后恢复、连续失败、超时和纯原生四种情形，检查失败时原执行器调用次数为零，恢复后可继续工作。
+
+#### R2-05 · P1 · 独立 Hook 的卸载异常可能终止工作线程
+
+模拟卸载异常时，错误从[独立 Hook 的预交接](comfyui_hook/tela_vram_handoff/__init__.py#L126) 向外抛出。PC3 ComfyUI 0.30.2 的 `main.py:372` 直接调用 `e.execute()`，之后才执行 `q.task_done()`。这条异常路径可能留下在线的 HTTP 接口和停止消费任务的工作线程。
+
+捕获预交接异常，按当前执行器接口为本次任务清空旧输出、记录失败状态和错误消息，让工作线程完成队列收尾。对同步和异步入口都连续提交两条模拟任务：第一条卸载失败，第二条恢复正常。核对第一条历史无旧输出、第二条正常完成、队列归零。
+
+#### R2-06 · P1 · 双引擎冷启动顺序不可靠
+
+[Linux `both`](scripts/switch_engine.sh#L399) 在等待 ComfyUI 就绪前先读 `/queue`。模拟 systemd 已 active、HTTP 尚未就绪时，脚本提前退出。[Windows `both`](scripts/switch_engine.ps1#L132) 则可能先启动 Tela，随后才发现已有 ComfyUI 任务。
+
+先暂停派单并检查已运行的服务和 PC1 仲裁状态。确认空闲后按需启动 Tela，等待 `ready=true`，复查队列并停放显存。再按需启动 ComfyUI，等待 `/system_stats` 和 `/queue` 可用，最后验证节点和 Hook。测试两端全停、单端已运行、已有任务和启动超时。已有任务时不得先行启动另一引擎。
+
+#### R2-07 · PC1 部署前核对失败任务接口
+
+[失败任务构造函数](comfyui_hook/gpu_arbiter_hook/__init__.py#L150) 使用 `execution.PromptRun` 和带 `run` 参数的 `add_message`。PC3 的 0.30.2 没有该类，模拟此接口时发生 `AttributeError`，租约已收尾。PC3 使用独立 Hook；PC1 是否受影响取决于实际版本。
+
+PC1 先检查本机 `execution.py` 中的 `PromptRun`、`add_message` 及工作线程如何读取执行结果。若由执行器保存状态，按该版本更新 `success`、`history_result`、`status_messages` 并使用对应的消息签名。以与实机相同的接口模拟申请失败和预卸载失败，确认失败历史正确且下一条任务可运行。
+
+#### R2-08 · 共存就绪条件与手动释放保护
+
+[PC3 启动脚本](scripts/start_comfyui_pc3.ps1#L43) 在薄节点校验失败后仍返回成功。`both` 模式应确认 `TelaVideoRender`、`TelaFreeVRAM` 和对应 Hook 已加载，缺失时返回非零并保持暂停派单。纯原生模式可单独判断。已运行的 ComfyUI 也要复核。
+
+[Windows `free`](scripts/switch_engine.ps1#L148) 与 [Linux `free`](scripts/switch_engine.sh#L409) 均应复用空闲检查。PC1 还要核对仲裁器是否正在交接。ComfyUI 的 `/free` 返回 200 仅表示工作线程收到了释放标志；应等到卸载完成或显存回落后再报告成功。用脚本测试覆盖繁忙时不发请求、释放超时和节点缺失。
+
+#### R2-09 · 云端可选模板缺少上传步骤
+
+[云端指南第 2 步](cloud-deploy/DEPLOY_CLOUD.md#L20) 没有上传[附录二](cloud-deploy/DEPLOY_CLOUD.md#L160) 所用的 `nginx-zuotech-ip.conf.example`。仅在需要 IP 入口时，将[可选模板](cloud-deploy/nginx-zuotech-ip.conf.example) 一并上传至云端 `/tmp/nginx-zuotech-ip.conf.example`，核对文件及独立证书后再启用。只用域名时保留默认模板即可。
+
+## 按节点更新与验收
+
+以下清单供远端维护人员执行。先核对本机实际路径、当前提交和本地改动，保留已知可用的 Hook、服务配置及启动参数。逐台暂停派单，确认运行中和等待中的任务均已清空；PC1 还需确认没有在途 LLM 请求。同步经审核的目标版本，确认包含 `36d05c9` 的修复或等效改动。**第一轮修复提交不包含第二轮待修项。**
+
+### PC1：更新安装副本并同步仲裁服务
+
+1. 按[PC1 记录](TELA_PC1_DEPLOY_LOG.md#L74)核对部署。此节点历史上把 Hook **复制**到 `$HOME/workplace/Comfyui/ComfyUI/custom_nodes/gpu_arbiter_hook/__init__.py`。更新仓库后，比较该文件与仓库 `comfyui_hook/gpu_arbiter_hook/__init__.py` 的内容，先保留现场差异，再同步安装副本。先通过 R2-07 兼容性检查。
+2. 在仓库根目录使用节点虚拟环境运行 `python -B -m unittest discover -s tests -q`。按 [README 的协议升级顺序](README.md#升级到仲裁协议-v2) 暂停网关与 ComfyUI、更新 Hook、重启 `gpu-arbiter.service`、启动 `comfyui.service`。核对 `~/.local/bin/switch-engine` 指向更新后的 `scripts/switch_engine.sh`。
+3. 核实 `/gpu_arbiter/state` 的 `instance` 与 `/arbiter/status` 的 `awaiting_sync=false`。受控验证原生、Tela、LLM 轮转和第一轮 02 的失败恢复。核对服务加载时间和日志，恢复网关后再恢复派单。
+
+### PC2：核对软链接、白名单及重启后的导入日志
+
+1. 按[PC2 记录](TELA_PC2_DEPLOY_LOG.md#L61)核对 `/media/zuo/nvme0n1p7/workplace/ComfyUI/ComfyUI-Ubuntu/data/custom_nodes/`。`tela_vram_handoff` 应指向更新后仓库的 `comfyui_hook/tela_vram_handoff`，`tela-comfyui` 保持指向 Tela 薄节点。若实际为复制目录，先备份并比对副本。检查 `start.sh` 的白名单包含两者。
+2. 核对 `~/.local/bin/switch-engine` 的实际目标。用节点 Python 在仓库根目录执行 `python -B -m unittest discover -s tests -p 'test_tela_vram_handoff.py' -v`。软链接指向新源码后仍需重启 `comfyui-local.service`，再从本次启动日志确认只包装了一个匹配的执行入口。
+3. 验证第五节的四路切换、R2-05 的失败后继续执行，以及 R2-02、03、06、08 的脚本行为。没有完整仲裁服务的节点只加载独立 Hook。
+
+### PC3 与云端
+
+- **PC3**：先以 `scripts/doctor_pc3.ps1` 核对路径和资源。R2-01 通过前不使用独占切换。重启后核对独立 Hook 导入日志，完成第五节双向切换、长片与 Spill 验收。历史样片不能证明新 Hook 已加载。
+- **云端**：备份当前生效的站点配置，核对是否已有 IP 入口在用。按第一轮 06 和 R2-09 选择模板，保留现有业务所需入口。`nginx -t` 成功后再重载，并验证原有业务入口；失败时恢复上一版配置。
+
+### 实机验收回填
+
+每台机器单独更新状态。只有实际加载版本、服务日志和验收结果齐全后才标记通过。失败时按第五节回滚，并追加失败原因及复测记录，保留原问题说明。
+
+| 节点 | 当前状态 | 目标提交 / 实际加载文件或链接 | 重启或重载时间 | 验收结果与证据 |
+| --- | --- | --- | --- | --- |
+| PC1 | 待远端部署 | 待填 | 待填 | 待验证租约、失败恢复和三方交接 |
+| PC2 | 待远端部署 | 待填 | 待填 | 待验证执行入口、队列和四路切换 |
+| PC3 | 已核对安装，待运行验收 | Junction 指向本仓库，进程加载版本待核 | 待填 | 自检已运行，渲染与清理待验收 |
+| 云端 | 待远端部署 | 待填 | 待填 | 待验证实际启用的模板和业务入口 |
