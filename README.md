@@ -18,6 +18,8 @@
 
 [第七轮复核](TELA_DEPLOY_REVIEW.md#第七轮复核)确认 R6-01 已修复，50 项 Python 单测通过。取消清理可能吞掉随后到达的原生卸载标志，见 [R7-01](TELA_DEPLOY_REVIEW.md#r7-01--p2--清理已取消请求会吞掉新的原生卸载请求)。
 
+[第八轮复核](TELA_DEPLOY_REVIEW.md#第八轮复核)确认 R7-01 已修复，51 项 Python 单测通过。单工作线程下，新任务恰在 `/free` 检查后入队会抢占工作线程并使卸载超时，见 [R8-01](TELA_DEPLOY_REVIEW.md#r8-01--p2--新任务抢占单工作线程唤醒后同步卸载等待至超时)。
+
 ## 升级到仲裁协议 v2
 
 **Hook 和仲裁器必须配套更新。** 旧 Hook 遇到申请失败仍会继续执行。升级前暂停提交，确认 ComfyUI 队列已清空、没有生成中的 LLM 请求，再停止网关和 ComfyUI。已同步 Hook 的机器可跳过 `install`。仅更新 Python 文件时无需替换 systemd 单元。
