@@ -4,6 +4,8 @@
 > 适用主机：Ubuntu 22.04 / Intel i7-14700F / 32GB RAM（31 GiB） / NVIDIA GeForce RTX 5060 8GB（Blackwell `sm_120`，Driver `580.196.07`，CUDA 13.0） / NVMe SSD  
 > 部署根目录：`/home/zuo/workplace/gpu-arbiter`
 
+部署或升级双引擎前，参阅 [ComfyUI 与 Tela 部署审查及整改方案](TELA_DEPLOY_REVIEW.md)。其中记录了 PC3 实测路径、两个已复现的 Hook 问题、三机验收清单和回滚步骤。
+
 ## 升级到仲裁协议 v2
 
 **Hook 和仲裁器必须配套更新。** 旧 Hook 遇到申请失败仍会继续执行。升级前暂停提交，确认 ComfyUI 队列已清空、没有生成中的 LLM 请求，再停止网关和 ComfyUI。已同步 Hook 的机器可跳过 `install`。仅更新 Python 文件时无需替换 systemd 单元。

@@ -6,6 +6,8 @@
 
 ---
 
+> **2026-12-17 更新**　本文保留初始设计。PC3 已迁移至 `E:\workplcae\ComfyUI-aki-v3.2`，模型使用整合包内置目录，Spill 位于 `D:\tela-spill`，内存预算为 `22gb`。请按 [PC3 实际部署记录](TELA_PC3_DEPLOY_LOG.md) 核对路径和启动参数，执行前查看[部署审查及整改方案](TELA_DEPLOY_REVIEW.md)。
+
 ## 一、 核心选型结论与架构设计
 
 ### 1.1 引擎选型结论
