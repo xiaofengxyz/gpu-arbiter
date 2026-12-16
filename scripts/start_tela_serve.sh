@@ -25,6 +25,10 @@ WORK_DIR="${TELA_WORK_DIR:-$DEFAULT_WORK_DIR}"
 CHECKPOINT="${TELA_CHECKPOINT:-minimax_h3_ref2va_pruned_int8_convrot.safetensors}"
 DIT_QUANT="${TELA_DIT_QUANT:-int8}"
 TEXT_QUANT="${TELA_TEXT_QUANT:-auto}"
+VAE_ENC_QUANT="${TELA_VAE_ENC_QUANT:-fp16}"
+VAE_DEC_QUANT="${TELA_VAE_DEC_QUANT:-int8:bf16}"
+SAMPLER="${TELA_SAMPLER:-res_multistep}"
+STEPS="${TELA_STEPS:-14}"
 VRAM_BUDGET="${TELA_VRAM_BUDGET:-$DEFAULT_VRAM_BUDGET}"
 RAM_BUDGET="${TELA_RAM_BUDGET:-$DEFAULT_RAM_BUDGET}"
 
@@ -40,6 +44,10 @@ exec "$TELA_BIN" serve \
   --checkpoint "$CHECKPOINT" \
   --quant "dit=$DIT_QUANT" \
   --quant "text=$TEXT_QUANT" \
+  --quant "vae-video-enc=$VAE_ENC_QUANT" \
+  --quant "vae-video-dec=$VAE_DEC_QUANT" \
+  --sampler "$SAMPLER" \
+  --steps "$STEPS" \
   --vram-budget "$VRAM_BUDGET" \
   --ram-budget "$RAM_BUDGET" \
   --spill-dir "$SPILL_DIR" \

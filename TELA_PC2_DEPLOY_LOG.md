@@ -8,12 +8,11 @@
 
 ## 一、 默认运行模式说明
 
-- **开机默认**：`comfyui-local.service`（`127.0.0.1:8188`，经 `frpc-comfy.service` 映射至集群 `comfy2`）为 `enabled`；`tela-serve.service`（`127.0.0.1:8080`）默认 `disabled`（按需启动，如需随开机共启可执行 `systemctl --user enable tela-serve.service`）。
-- **当前运行状态（`both` 共存模式）**：
-  - `comfyui-local.service` 与 `tela-serve.service` 同时在线，且 `tela-serve` 启动就绪后会自动执行 `POST /free` 将显存停放回基线（整卡仅占 ~1 GiB）。
-  - 外部请求进入 `comfy2 (:8188)` 时，**由工作流节点类型决定执行引擎**：
-    - 原生 `UNETLoader` / `SamplerCustomAdvanced` 工作流 → 走 **ComfyUI 原生推理**；
-    - `TelaVideoRender` / `TelaImageRender` 薄节点工作流 → 自动转发给本机 **`tela serve` (`127.0.0.1:8080`)** 执行（~0.5 s 恢复显存，建议在工作流末尾接 `TelaFreeVRAM`）。
+- **开机默认**：`comfyui-local.service`（`127.0.0.1:8188`，经 `frpc-comfy.service` 映射至集群 `comfy2`）与 `tela-serve.service`（`127.0.0.1:8080`）均已设为 `enabled`（开机共启）。
+- **当前运行状态（`both` 共存 + 自动显存交接）**：
+  - ComfyUI 已挂载轻量跨引擎交接钩子 `tela_vram_handoff`（`comfyui_hook/tela_vram_handoff/__init__.py`）：
+    - 执行原生 `UNETLoader` / `SamplerCustomAdvanced` 工作流前 → 自动向 `http://127.0.0.1:8080/free` 停放 `tela` 显存，由 **ComfyUI 原生推理**（支持 `FL2VA` ↔ `Ref2VA` 自动切换）；
+    - 执行 `TelaVideoRender` / `TelaImageRender` 薄节点工作流前 → 自动卸载 ComfyUI 显存，由 **`tela serve` (`127.0.0.1:8080`)** 执行（同进程零重启热切换 `FL2VA` ↔ `Ref2VA`，工作流末尾 `TelaFreeVRAM` 即时释放显存）。
 - **手动切换独占引擎**：
   ```bash
   switch-engine comfyui  # 释放并停止 tela-serve，仅运行 ComfyUI（独占显存/内存）
@@ -55,17 +54,19 @@ mv "$MODELS_DIR/diffusion_models/minimax_h3_video_vae_int8_convrot.safetensors" 
 在 `~/.bashrc` 中持久化 `PATH="$HOME/.local/bin:$PATH"`、`TELA_MODELS` 与 `TELA_SPILL_DIR`，并在 ComfyUI `extra_model_paths.yaml` 中补充 `loras: loras`。
 
 ### 3. 配置 `tela-serve` 常驻服务与引擎切换脚本
-- 启动脚本：`scripts/start_tela_serve.sh`（严格绑定 `127.0.0.1:8080`、`TELA_OFFLINE=1`、`--quant dit=int8 --quant text=auto --vram-budget 6000mb --ram-budget 10gb --spark off --step-cache off`）
-- systemd 用户服务：`deploy/local/tela-serve.service` → 复制到 `~/.config/systemd/user/tela-serve.service` 并 `systemctl --user daemon-reload`
+- 启动脚本：`scripts/start_tela_serve.sh`（对齐 PC3 画质配置，严格绑定 `127.0.0.1:8080`、`TELA_OFFLINE=1`、`--quant dit=int8 --quant text=auto --quant vae-video-enc=fp16 --quant vae-video-dec=int8:bf16 --sampler res_multistep --steps 14 --vram-budget 6000mb --ram-budget 10gb --spark off --step-cache off`）
+- systemd 用户服务：`deploy/local/tela-serve.service` → 复制到 `~/.config/systemd/user/tela-serve.service` 并 `systemctl --user daemon-reload && systemctl --user enable tela-serve.service`
 - 引擎切换脚本：`scripts/switch_engine.sh` → 软链至 `~/.local/bin/switch-engine`
 
-### 4. 接入 ComfyUI `tela-comfyui` 薄节点与 `arbiter.py` 协同
+### 4. 接入 ComfyUI `tela-comfyui` 薄节点、`tela_vram_handoff` 钩子与 `arbiter.py` 协同
 ```bash
 mkdir -p /media/zuo/nvme0n1p7/workplace/ComfyUI/ComfyUI-Ubuntu/data/custom_nodes
 ln -sfn /media/zuo/nvme0n1p7/workplace/tela/comfyui \
         /media/zuo/nvme0n1p7/workplace/ComfyUI/ComfyUI-Ubuntu/data/custom_nodes/tela-comfyui
+ln -sfn /media/zuo/nvme0n1p7/workplace/gpu-arbiter/comfyui_hook/tela_vram_handoff \
+        /media/zuo/nvme0n1p7/workplace/ComfyUI/ComfyUI-Ubuntu/data/custom_nodes/tela_vram_handoff
 ```
-- 在 `ComfyUI-Ubuntu/start.sh` 中增加 `--whitelist-custom-nodes tela-comfyui` 并重启 `comfyui-local.service`，验证加载全部 8 个 `Tela*` 节点。
+- 在 `ComfyUI-Ubuntu/start.sh` 中增加 `--whitelist-custom-nodes tela-comfyui tela_vram_handoff` 并重启 `comfyui-local.service`，验证加载全部 8 个 `Tela*` 节点与跨引擎显存交接钩子。
 - 在 `arbiter.py` 切回 LLM 前新增 `_free_tela_best_effort()`，向 `http://127.0.0.1:8080/free` 发送 `POST /free`（未运行 `tela` 时静默忽略），`tests/` 全部 31 项单元测试通过。
 
 ---
@@ -96,3 +97,16 @@ ln -sfn /media/zuo/nvme0n1p7/workplace/tela/comfyui \
 | **峰值显存（整卡）** | `7593 MiB` | `7463 MiB` | **`5777 MiB`** | **`5769 MiB`** | 降低 **~1.7–1.8 GiB** |
 | **峰值内存（整机）** | `13732 MiB` | `12258 MiB` | `12287 MiB` | **`11052 MiB`** | 降低 **~1.2–1.4 GiB** |
 | **Spill 残留 / `/free`** | — | — | `0` 残留 | `0` 残留，`4830→756 MiB` 瞬时释放 | 显存安全边界显著更高 |
+
+---
+
+## 五、 四路零重启自动切换验收（`both` 模式，对齐 PC3）
+
+在 `comfyui-local.service` 与 `tela-serve.service` 共存、**全程零重启服务**条件下，通过 ComfyUI API 连续提交 4 条工作流（`480×864` · `73` 帧 · `6` 步 · `res_multistep` · `vae-video-dec=int8:bf16` · `seed=42`）：
+
+| 顺序 | 路径与模型 | 切换动作 | 端到端耗时 | 峰值显存 | 结束后显存 | 输出体积 | 结论 |
+| :-: | :--- | :--- | :---: | :---: | :---: | :---: | :--- |
+| 1 | ComfyUI 原生 `FL2VA` | `tela_vram_handoff` 停放 `tela` 后执行 | `70.14 s` | `7518 MiB` | `944 MiB` | `1369.6 KB` | 通过 |
+| 2 | ComfyUI 原生 `Ref2VA` | ComfyUI 内自动切 `FL2VA → Ref2VA` | `69.14 s` | `7580 MiB` | `941 MiB` | `1883.8 KB` | 通过 |
+| 3 | ComfyUI 薄节点 `tela` `FL2VA` | 自动卸载 ComfyUI + `tela` 同进程热切 `Ref2VA → FL2VA` + `TelaFreeVRAM` | **`39.05 s`** | **`5946 MiB`** | **`942 MiB`** | `650.4 KB` | 通过（快 `1.80×`） |
+| 4 | ComfyUI 薄节点 `tela` `Ref2VA` | `tela` 同进程热切 `FL2VA → Ref2VA` + `TelaFreeVRAM` | **`36.04 s`** | **`5946 MiB`** | **`942 MiB`** | `1161.8 KB` | 通过（快 `1.92×`） |
