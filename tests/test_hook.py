@@ -38,6 +38,7 @@ class HookTests(unittest.IsolatedAsyncioTestCase):
         self.ps.app.add_routes(self.ps.routes)
         upstream = await self.enterAsyncContext(TestServer(self.ps.app))
         self.enterContext(patch.object(arbiter, 'COMFY_UPSTREAM', str(upstream.make_url('/')).rstrip('/')))
+        self.enterContext(patch.object(arbiter, 'TELA_UPSTREAM', ''))
 
     async def test_execute_and_release(self):
         cpu_model = MagicMock()
@@ -138,3 +139,92 @@ class HookTests(unittest.IsolatedAsyncioTestCase):
         await self.hook.execute(self.executor, native_prompt, 'n1')
         self.mm.unload_all_models.assert_not_called()
         self.assertEqual(len(tela_freed), 1)
+
+    async def test_pre_handoff_unload_fails_once_then_recovers(self):
+        """预交接卸载首次失败、finally 重试成功时，应跳过渲染并正常释放租约。"""
+        gpu_model = MagicMock()
+        gpu_model.current_loaded_device.return_value.type = 'cuda'
+        # 第一次调用（预交接）发现模型仍在 CUDA，第二次（_finish 重试）卸载成功。
+        self.mm.loaded_models.side_effect = [[gpu_model], []]
+        tela_prompt = {"1": {"class_type": "TelaVideoRender", "inputs": {}}}
+
+        with self.assertLogs('gpu_arbiter_hook', level='ERROR'):
+            run = await self.hook.execute(self.executor, tela_prompt, 'p-retry')
+
+        self.assertFalse(run.success)
+        self.hook._original.assert_not_awaited()
+        self.assertFalse(self.hook._running)
+        self.assertFalse(self.a.comfy_active)
+        self.assertEqual(self.a.owner, 'none')
+
+    async def test_pre_handoff_unload_persistent_failure_blocks_llm_until_recovered(self):
+        """预交接与收尾持续卸载失败时，保持 comfy_error，恢复卸载后 LLM 才能获取 GPU。"""
+        gpu_model = MagicMock()
+        gpu_model.current_loaded_device.return_value.type = 'cuda'
+        self.mm.loaded_models.return_value = [gpu_model]
+        tela_prompt = {"1": {"class_type": "TelaVideoRender", "inputs": {}}}
+
+        with self.assertLogs('gpu_arbiter_hook', level='ERROR'):
+            run = await self.hook.execute(self.executor, tela_prompt, 'p-stuck')
+
+        self.assertFalse(run.success)
+        self.hook._original.assert_not_awaited()
+        self.assertFalse(self.hook._running)
+        self.assertFalse(self.a.comfy_active)
+        self.assertEqual(self.a.owner, 'comfy_error')
+        self.assertTrue(self.a.comfy_has_models)
+
+        # 未确认卸载前禁止把 GPU 交给 LLM。
+        with self.assertRaises(web.HTTPServiceUnavailable):
+            await self.a.acquire_llm()
+        self.assertEqual(self.a.owner, 'comfy_error')
+
+        # 恢复卸载能力后，下一次 LLM 请求可成功完成。
+        self.mm.loaded_models.return_value = []
+        await asyncio.wait_for(self.a.acquire_llm(), 1)
+        self.assertEqual(self.a.owner, 'llm')
+
+    async def test_pre_handoff_cancelled_releases_lease(self):
+        """预交接期间被取消时，必须退出运行态并强制释放租约，不执行原渲染。"""
+        cancel_gate = asyncio.Event()
+        entered = asyncio.Event()
+
+        async def slow_free_tela(session):
+            entered.set()
+            await cancel_gate.wait()
+
+        native_prompt = {"1": {"class_type": "UNETLoader", "inputs": {}}}
+        self.ps.prompt_queue.get_tasks_remaining.return_value = 3
+
+        with patch.object(self.hook, '_free_tela', slow_free_tela):
+            task = asyncio.create_task(
+                self.hook.execute(self.executor, native_prompt, 'p-cancel')
+            )
+            await asyncio.wait_for(entered.wait(), 1)
+            task.cancel()
+            with self.assertRaises(asyncio.CancelledError):
+                await task
+
+        self.hook._original.assert_not_awaited()
+        self.assertFalse(self.hook._running)
+        self.assertFalse(self.a.comfy_active)
+        self.assertEqual(self.a.owner, 'none')
+        self.mm.unload_all_models.assert_called_once()
+
+    async def test_pre_handoff_failure_forces_unload_even_with_queued_tasks(self):
+        """即使队列仍有后续排队任务，预交接失败也必须以 has_more=False 强制卸载。"""
+        self.ps.prompt_queue.get_tasks_remaining.return_value = 5
+        gpu_model = MagicMock()
+        gpu_model.current_loaded_device.return_value.type = 'cuda'
+        self.mm.loaded_models.side_effect = [[gpu_model], []]
+        tela_prompt = {"1": {"class_type": "TelaVideoRender", "inputs": {}}}
+
+        with self.assertLogs('gpu_arbiter_hook', level='ERROR'):
+            run = await self.hook.execute(self.executor, tela_prompt, 'p-more')
+
+        self.assertFalse(run.success)
+        self.hook._original.assert_not_awaited()
+        self.assertFalse(self.hook._running)
+        self.assertFalse(self.a.comfy_active)
+        self.assertEqual(self.a.owner, 'none')
+        self.assertFalse(self.a.comfy_has_models)

@@ -147,6 +147,30 @@ async def _finish(session, payload, has_more):
         log.exception("GPU release incomplete; check arbiter state before resuming")
 
 
+def _build_failed_run(executor, prompt_id, extra_data, exc):
+    """构造失败的 PromptRun 并记录执行错误，供工作线程安全结束当前队列项。"""
+    run = execution.PromptRun(prompt_id, extra_data.get("client_id"))
+    run.success = False
+    run.history_result = {"outputs": {}, "meta": {}}
+    executor.add_message(
+        run,
+        "execution_error",
+        {
+            "prompt_id": prompt_id,
+            "node_id": None,
+            "node_type": "GPUArbiter",
+            "exception_type": "GPUUnavailable",
+            "exception_message": str(exc),
+            "executed": [],
+            "traceback": [],
+            "current_inputs": {},
+            "current_outputs": [],
+        },
+        broadcast=False,
+    )
+    return run
+
+
 async def execute(self, prompt, prompt_id, extra_data=None, execute_outputs=None):
     global _worker, _warm, _running
     extra_data = {} if extra_data is None else extra_data
@@ -157,46 +181,64 @@ async def execute(self, prompt, prompt_id, extra_data=None, execute_outputs=None
             await _register(session)
             offer = await _post(session, "acquire", payload)
             payload["lease_id"] = offer["lease_id"]
-            # A new arbiter must see us as busy even if it starts during the ACK.
+            # 即使新仲裁器在 ACK 期间启动，也必须看到本端已处于忙碌态。
             _running = True
             try:
                 await _post(session, "ack", payload)
             except BaseException:
-                _warm = payload['lease_id']
+                _warm = payload["lease_id"]
                 _running = False
                 await _finish(session, payload, False)
                 raise
         except Exception as exc:
-            # The worker needs a failed PromptRun to complete the queue entry.
+            # 工作线程需要一个失败的 PromptRun 来完成当前队列条目。
             log.error("GPU unavailable for %s: %s", prompt_id, exc)
-            run = execution.PromptRun(prompt_id, extra_data.get("client_id"))
-            run.success = False
-            run.history_result = {"outputs": {}, "meta": {}}
-            self.add_message(run, "execution_error", {
-                "prompt_id": prompt_id, "node_id": None, "node_type": "GPUArbiter",
-                "exception_type": "GPUUnavailable", "exception_message": str(exc),
-                "executed": [], "traceback": [], "current_inputs": {}, "current_outputs": [],
-            }, broadcast=False)
-            return run
+            return _build_failed_run(self, prompt_id, extra_data, exc)
 
+        # ACK 成功后的预交接与原执行器处于同一 try/finally 保护下，
+        # 确保任何异常或取消都会退出运行态并执行一次租约收尾。
         _warm = None
-        if _uses_tela(prompt):
-            # Free any warm ComfyUI models before handing GPU work to tela-serve.
-            _unload()
-        else:
-            # Park tela-serve VRAM before native ComfyUI loads models.
-            await _free_tela(session)
+        force_unload = False
         try:
-            return await _original(self, prompt, prompt_id, extra_data,
-                                   [] if execute_outputs is None else execute_outputs)
-        finally:
-            _warm = payload['lease_id']
-            _running = False
             try:
-                more = server.PromptServer.instance.prompt_queue.get_tasks_remaining() > 1
-            except Exception:
-                log.exception("Queue state unknown, requesting unload")
+                if _uses_tela(prompt):
+                    # 交接给 tela-serve 前卸载所有 ComfyUI 驻留模型。
+                    _unload()
+                else:
+                    # 运行原生 ComfyUI 前先请求 tela-serve 归还显存。
+                    await _free_tela(session)
+            except Exception as exc:
+                # 预交接失败时强制要求卸载，并向 ComfyUI 报告失败、跳过渲染。
+                force_unload = True
+                log.error("GPU pre-handoff failed for %s: %s", prompt_id, exc)
+                return _build_failed_run(self, prompt_id, extra_data, exc)
+            except BaseException:
+                # 预交接期间被取消（如 CancelledError），强制卸载后再向上抛出。
+                force_unload = True
+                raise
+
+            return await _original(
+                self,
+                prompt,
+                prompt_id,
+                extra_data,
+                [] if execute_outputs is None else execute_outputs,
+            )
+        finally:
+            _warm = payload["lease_id"]
+            _running = False
+            if force_unload:
+                # 预交接失败或取消时，即使队列中仍有后续任务也必须要求卸载。
                 more = False
+            else:
+                try:
+                    more = (
+                        server.PromptServer.instance.prompt_queue.get_tasks_remaining()
+                        > 1
+                    )
+                except Exception:
+                    log.exception("Queue state unknown, requesting unload")
+                    more = False
             await _finish(session, payload, more)
 
 

@@ -1,0 +1,198 @@
+# ==============================================================================
+# 可选：IP + 端口直连 HTTPS 入口模板（ICP 备案过渡期使用，不依赖域名 SNI）
+#
+# 注意：
+# - 本文件默认不随 nginx-zuotech.conf 启用，避免全新部署仅安装泛域名证书时 nginx -t 失败。
+# - 启用前必须先签发并安装 IP 证书到 /etc/nginx/ssl/ip-39.106.124.12/{fullchain,privkey}.pem。
+# - 依赖主配置 nginx-zuotech.conf 已定义的 $connection_upgrade 与 $comfy_auth_ok 变量。
+# - 公网防火墙需额外放行 TCP 38431-38434（仍保持 38451-38454 禁止公网访问）。
+# ==============================================================================
+
+# 6.1 LLM API: https://39.106.124.12:38431/v1  (Auth: LLM_API_KEY on pc1 :8082)
+server {
+    listen 38431 ssl http2;
+    server_name _;
+
+    ssl_certificate     /etc/nginx/ssl/ip-39.106.124.12/fullchain.pem;
+    ssl_certificate_key /etc/nginx/ssl/ip-39.106.124.12/privkey.pem;
+    ssl_protocols       TLSv1.2 TLSv1.3;
+    ssl_ciphers         HIGH:!aNULL:!MD5;
+    ssl_session_cache   shared:SSL:10m;
+    ssl_session_timeout 10m;
+
+    client_max_body_size 256m;
+    server_tokens off;
+
+    location / {
+        proxy_pass http://127.0.0.1:38451;
+        proxy_http_version 1.1;
+        proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+
+        proxy_buffering off;
+        proxy_request_buffering off;
+        proxy_cache off;
+
+        proxy_connect_timeout 30s;
+        proxy_send_timeout    600s;
+        proxy_read_timeout    600s;
+    }
+}
+
+# 6.2 ComfyUI PC1: https://39.106.124.12:38432  (Auth: COMFY_API_KEY in Nginx)
+server {
+    listen 38432 ssl http2;
+    server_name _;
+
+    ssl_certificate     /etc/nginx/ssl/ip-39.106.124.12/fullchain.pem;
+    ssl_certificate_key /etc/nginx/ssl/ip-39.106.124.12/privkey.pem;
+    ssl_protocols       TLSv1.2 TLSv1.3;
+    ssl_ciphers         HIGH:!aNULL:!MD5;
+    ssl_session_cache   shared:SSL:10m;
+    ssl_session_timeout 10m;
+
+    client_max_body_size 256m;
+    server_tokens off;
+
+    location ~ ^/(api/)?(system_stats|object_info(/.*)?|queue|history(/.*)?|view|(vhs/)?viewvideo|embeddings|models(/.*)?|prompt|interrupt|free|upload/(image|mask)|ws)$ {
+        if ($request_method = OPTIONS) {
+            add_header Access-Control-Allow-Origin "*" always;
+            add_header Access-Control-Allow-Methods "GET, POST, OPTIONS" always;
+            add_header Access-Control-Allow-Headers "Authorization, Content-Type, X-API-Key" always;
+            return 204;
+        }
+        if ($comfy_auth_ok = 0) {
+            return 401 '{"error":{"message":"Invalid or missing API key (comfy1)","type":"auth_error"}}';
+        }
+
+        proxy_pass http://127.0.0.1:38452;
+        proxy_http_version 1.1;
+        proxy_set_header Upgrade $http_upgrade;
+        proxy_set_header Connection $connection_upgrade;
+        proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+        proxy_set_header Authorization "";
+        proxy_set_header X-API-Key "";
+
+        proxy_buffering off;
+        proxy_request_buffering off;
+        proxy_cache off;
+
+        proxy_connect_timeout 30s;
+        proxy_send_timeout    600s;
+        proxy_read_timeout    600s;
+    }
+
+    location / {
+        default_type application/json;
+        return 403 '{"error":{"message":"Forbidden"}}';
+    }
+}
+
+# 6.3 ComfyUI PC2: https://39.106.124.12:38433  (Auth: COMFY_API_KEY in Nginx)
+server {
+    listen 38433 ssl http2;
+    server_name _;
+
+    ssl_certificate     /etc/nginx/ssl/ip-39.106.124.12/fullchain.pem;
+    ssl_certificate_key /etc/nginx/ssl/ip-39.106.124.12/privkey.pem;
+    ssl_protocols       TLSv1.2 TLSv1.3;
+    ssl_ciphers         HIGH:!aNULL:!MD5;
+    ssl_session_cache   shared:SSL:10m;
+    ssl_session_timeout 10m;
+
+    client_max_body_size 256m;
+    server_tokens off;
+
+    location ~ ^/(api/)?(system_stats|object_info(/.*)?|queue|history(/.*)?|view|(vhs/)?viewvideo|embeddings|models(/.*)?|prompt|interrupt|free|upload/(image|mask)|ws)$ {
+        if ($request_method = OPTIONS) {
+            add_header Access-Control-Allow-Origin "*" always;
+            add_header Access-Control-Allow-Methods "GET, POST, OPTIONS" always;
+            add_header Access-Control-Allow-Headers "Authorization, Content-Type, X-API-Key" always;
+            return 204;
+        }
+        if ($comfy_auth_ok = 0) {
+            return 401 '{"error":{"message":"Invalid or missing API key (comfy2)","type":"auth_error"}}';
+        }
+
+        proxy_pass http://127.0.0.1:38453;
+        proxy_http_version 1.1;
+        proxy_set_header Upgrade $http_upgrade;
+        proxy_set_header Connection $connection_upgrade;
+        proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+        proxy_set_header Authorization "";
+        proxy_set_header X-API-Key "";
+
+        proxy_buffering off;
+        proxy_request_buffering off;
+        proxy_cache off;
+
+        proxy_connect_timeout 30s;
+        proxy_send_timeout    600s;
+        proxy_read_timeout    600s;
+    }
+
+    location / {
+        default_type application/json;
+        return 403 '{"error":{"message":"Forbidden"}}';
+    }
+}
+
+# 6.4 ComfyUI PC3: https://39.106.124.12:38434  (Auth: COMFY_API_KEY in Nginx)
+server {
+    listen 38434 ssl http2;
+    server_name _;
+
+    ssl_certificate     /etc/nginx/ssl/ip-39.106.124.12/fullchain.pem;
+    ssl_certificate_key /etc/nginx/ssl/ip-39.106.124.12/privkey.pem;
+    ssl_protocols       TLSv1.2 TLSv1.3;
+    ssl_ciphers         HIGH:!aNULL:!MD5;
+    ssl_session_cache   shared:SSL:10m;
+    ssl_session_timeout 10m;
+
+    client_max_body_size 256m;
+    server_tokens off;
+
+    location ~ ^/(api/)?(system_stats|object_info(/.*)?|queue|history(/.*)?|view|(vhs/)?viewvideo|embeddings|models(/.*)?|prompt|interrupt|free|upload/(image|mask)|ws)$ {
+        if ($request_method = OPTIONS) {
+            add_header Access-Control-Allow-Origin "*" always;
+            add_header Access-Control-Allow-Methods "GET, POST, OPTIONS" always;
+            add_header Access-Control-Allow-Headers "Authorization, Content-Type, X-API-Key" always;
+            return 204;
+        }
+        if ($comfy_auth_ok = 0) {
+            return 401 '{"error":{"message":"Invalid or missing API key (comfy3)","type":"auth_error"}}';
+        }
+
+        proxy_pass http://127.0.0.1:38454;
+        proxy_http_version 1.1;
+        proxy_set_header Upgrade $http_upgrade;
+        proxy_set_header Connection $connection_upgrade;
+        proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+        proxy_set_header Authorization "";
+        proxy_set_header X-API-Key "";
+
+        proxy_buffering off;
+        proxy_request_buffering off;
+        proxy_cache off;
+
+        proxy_connect_timeout 30s;
+        proxy_send_timeout    600s;
+        proxy_read_timeout    600s;
+    }
+
+    location / {
+        default_type application/json;
+        return 403 '{"error":{"message":"Forbidden"}}';
+    }
+}

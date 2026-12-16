@@ -1,0 +1,37 @@
+# PC3（Windows 11 · RTX 4060 Laptop 8GB · sm_89）统一本地配置模板
+# 如需自定义路径，请复制为同目录下的 pc3.config.psd1（受脚本优先加载）。
+@{
+    # 整合包根目录（注意 workplcae 为本机真实目录名）
+    ComfyPackageRoot = "E:\workplcae\ComfyUI-aki-v3.2"
+    PythonExe        = "E:\workplcae\ComfyUI-aki-v3.2\python\python.exe"
+    ComfyDir         = "E:\workplcae\ComfyUI-aki-v3.2\ComfyUI"
+    ComfyMainPy      = "E:\workplcae\ComfyUI-aki-v3.2\ComfyUI\main.py"
+    ModelsDir        = "E:\workplcae\ComfyUI-aki-v3.2\ComfyUI\models"
+
+    # Tela 二进制、源码薄节点与内置 NVMe Spill 目录（使用 %LOCALAPPDATA% 占位，由加载器展开）
+    TelaExe          = '%LOCALAPPDATA%\tela\bin\tela.exe'
+    TelaComfyNodeSrc = "E:\workplcae\tela\comfyui"
+    SpillDir         = "D:\tela-spill"
+
+    # 本地环回监听地址（严禁改为 0.0.0.0 暴露到局域网/公网）
+    ComfyListenHost  = "127.0.0.1"
+    ComfyPort        = 8188
+    TelaListenAddr   = "127.0.0.1:8080"
+
+    # Tela 正式渲染参数（PC3 sm_89 已验证基线）
+    TelaCheckpoint   = "minimax_h3_ref2va_pruned_int8_convrot.safetensors"
+    TelaVramBudget   = "6000mb"
+    TelaRamBudget    = "22gb"
+    TelaTextQuant    = "int8"
+    TelaDitQuant     = "int8"
+    TelaVaeEncQuant  = "fp16"
+    TelaVaeDecQuant  = "int8:bf16"
+    TelaSampler      = "res_multistep"
+    TelaSteps        = 14
+    TelaOffline      = "1"
+
+    # 启动前资源告警阈值（仅提示，不强制覆盖默认预算）
+    MinFreeRamGB     = 14.0
+    MinFreeDiskGB    = 15.0
+    ReadyTimeoutSec  = 60
+}

@@ -135,3 +135,33 @@ curl https://comfy1.zuotech.cn:38443/system_stats -H "Authorization: Bearer <你
      - 实时查看各电脑状态：`GET https://comfy.zuotech.cn:38443/pool/status`
 
 调度池重启后，会从队列探测和 `GET /history/{prompt_id}` 重建任务归属。请求 `/interrupt` 时提交 `prompt_id`，归属不明时可显式指定 `X-Comfy-Node`。读取图片或视频时建议带 `?prompt_id=...` 或原会话头。文件按类型、子目录和文件名匹配，无法确定归属或同名冲突时返回 409。指定节点离线时返回 503，文件不存在时保留该节点的 404，不切换到其他电脑读取同名文件。
+
+---
+
+## 附录二（可选，默认不加载）：启用 IP + 端口直连 HTTPS 入口（`38431`–`38434`）
+
+默认模板 `nginx-zuotech.conf` 仅依赖泛域名证书 `/etc/nginx/ssl/zuotech.cn/`，保证全新部署按第 1–4 步操作即可通过 `nginx -t`。  
+若在域名 ICP 备案过渡期需要通过 IP + 端口直连（`https://39.106.124.12:38431`–`38434`），再按以下步骤单独启用 `nginx-zuotech-ip.conf.example`：
+
+1. **放行防火墙端口**：在阿里云控制台放行入方向 **TCP `38431`–`38434`**（以及短期签发 IP 证书所需的 HTTP-01 TCP `80`，仍禁止公网访问 `38451`–`38454`）。
+2. **准备并安装 IP 证书与自动续期**：
+   ```bash
+   mkdir -p /etc/nginx/ssl/ip-39.106.124.12
+   # 使用 acme.sh（支持短期 IP 证书的 CA）签发并安装到独立目录：
+   ~/.acme.sh/acme.sh --issue --standalone -d 39.106.124.12 --certificate-profile shortlived
+   ~/.acme.sh/acme.sh --install-cert -d 39.106.124.12 \
+     --fullchain-file /etc/nginx/ssl/ip-39.106.124.12/fullchain.pem \
+     --key-file       /etc/nginx/ssl/ip-39.106.124.12/privkey.pem \
+     --reloadcmd      "nginx -t && systemctl reload nginx"
+   ```
+3. **拷贝并启用可选配置（先校验再重载，失败即撤回）**：
+   ```bash
+   # 先确认默认配置已正常加载（提供 $connection_upgrade 与 $comfy_auth_ok）
+   cp /tmp/nginx-zuotech-ip.conf.example /etc/nginx/sites-available/zuotech-ai-ip.conf
+   ln -sf /etc/nginx/sites-available/zuotech-ai-ip.conf /etc/nginx/sites-enabled/zuotech-ai-ip.conf
+   # CentOS / Alibaba Cloud Linux 请改为：
+   # cp /tmp/nginx-zuotech-ip.conf.example /etc/nginx/conf.d/zuotech-ai-ip.conf
+
+   # 必须先通过 nginx -t 才重载；若失败则移除软链保留上一版运行配置
+   nginx -t && systemctl reload nginx
+   ```
