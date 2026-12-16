@@ -14,6 +14,8 @@
 
 最新[第五轮复核](TELA_DEPLOY_REVIEW.md#第五轮复核)确认 R4-01 的推理中直接卸载路径已修复，48 项 Python 单测通过；仍有一个任务取消后状态无法释放的问题，见 [R5-01](TELA_DEPLOY_REVIEW.md#r5-01--p1--等待执行态的任务被取消后会永久占用状态)。
 
+[第六轮复核](TELA_DEPLOY_REVIEW.md#第六轮复核)确认 R5-01 已修复，49 项 Python 单测通过。取消同步卸载请求时仍可能留下迟到卸载，见 [R6-01](TELA_DEPLOY_REVIEW.md#r6-01--p2--取消卸载请求时提前释放状态迟到的卸载仍会执行)。
+
 ## 升级到仲裁协议 v2
 
 **Hook 和仲裁器必须配套更新。** 旧 Hook 遇到申请失败仍会继续执行。升级前暂停提交，确认 ComfyUI 队列已清空、没有生成中的 LLM 请求，再停止网关和 ComfyUI。已同步 Hook 的机器可跳过 `install`。仅更新 Python 文件时无需替换 systemd 单元。
