@@ -20,6 +20,8 @@
 scp /home/zuo/workplace/gpu-arbiter/cloud-deploy/nginx-zuotech.conf \
     /home/zuo/workplace/gpu-arbiter/cloud-deploy/zuotech-comfy-auth.conf.example \
     root@39.106.124.12:/tmp/
+# 如需启用附录二的可选 IP 直连入口，请一并上传：
+# scp /home/zuo/workplace/gpu-arbiter/cloud-deploy/nginx-zuotech-ip.conf.example root@39.106.124.12:/tmp/
 ```
 
 ## 第 3 步：登录阿里云服务器，安装 Nginx 并签发 `*.zuotech.cn` 免费泛域名证书

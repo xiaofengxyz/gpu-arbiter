@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # ComfyUI 与 tela-serve 引擎切换及状态检测脚本（Linux systemd --user）。
-# 遵循 Google Shell Style Guide，支持繁忙保护、JSON 就绪校验与严格非零退出码。
+# 遵循 Google Shell Style Guide，支持严格 JSON 状态解析（jobs_queued/jobs_in_progress）、
+# 白名单空闲保护、共存节点校验与非零退出码。
 set -euo pipefail
 
 if [[ -z "${COMFY_UNIT:-}" ]]; then
@@ -26,12 +27,12 @@ Usage: switch_engine.sh [--force] <comfyui|tela|both|free|status>
 Modes:
   comfyui  安全停止 tela-serve 并仅运行 ComfyUI（独占 GPU/RAM）
   tela     安全停止 ComfyUI 并仅运行 tela-serve（独占 GPU/RAM）
-  both     同时运行 ComfyUI（含 tela-comfyui 薄节点）与 tela-serve，并预释放 tela 显存
-  free     对当前运行中的引擎调用 POST /free 释放显存
+  both     按顺序启动 tela-serve（预释放显存）与 ComfyUI 并校验薄节点就绪
+  free     空闲检查通过后，对运行中的引擎调用 POST /free 释放显存
   status   输出服务状态（STOPPED/STARTING/READY/BUSY/ERROR）与显存占用
 
 Options:
-  --force  忽略繁忙队列/仲裁状态保护，强制执行切换（谨慎使用）
+  --force  忽略 BUSY 队列保护强制切换（仍不会绕过 ERROR 异常保护）
 EOF
 }
 
@@ -43,19 +44,16 @@ log_err() {
   echo "[switch] ERROR: $*" >&2
 }
 
-# 检查指定 systemd --user 单元是否处于活跃态。
 unit_is_active() {
   local unit="$1"
   systemctl --user is-active --quiet "$unit" 2>/dev/null
 }
 
-# 检查指定 systemd --user 单元是否已注册。
 unit_exists() {
   local unit="$1"
   systemctl --user list-unit-files "$unit" 2>/dev/null | grep -q "^${unit}"
 }
 
-# 安全停止服务：区分“已停止/不存在”与“停止失败”。
 stop_unit_safely() {
   local unit="$1"
   if ! unit_exists "$unit"; then
@@ -77,7 +75,6 @@ stop_unit_safely() {
   log_info "unit=$unit phase=stop state=STOPPED"
 }
 
-# 安全启动服务。
 start_unit_safely() {
   local unit="$1"
   if ! systemctl --user start "$unit"; then
@@ -99,15 +96,19 @@ import sys
 
 try:
     data = json.loads(sys.argv[1])
-    running = len(data.get("queue_running", []))
-    pending = len(data.get("queue_pending", []))
-    print(f"{running} {pending}")
+    if not isinstance(data, dict):
+        sys.exit(1)
+    running = data.get("queue_running")
+    pending = data.get("queue_pending")
+    if not isinstance(running, list) or not isinstance(pending, list):
+        sys.exit(1)
+    print(f"{len(running)} {len(pending)}")
 except Exception:
     sys.exit(1)
 PY
 }
 
-# 解析 Tela /health JSON，返回 "READY" / "BUSY" / "STARTING" / "ERROR"。
+# R2-02: 严格按 Tela v0.5.21 /health 结构（ready, jobs_queued, jobs_in_progress）判定状态。
 query_tela_health_state() {
   local body
   if ! body="$(curl -fsS --max-time 3 "$TELA_URL/health" 2>/dev/null)"; then
@@ -123,32 +124,73 @@ try:
     if not isinstance(data, dict):
         print("ERROR")
         sys.exit(1)
-    # 若上游报告在途任务字段（busy/active_jobs/in_flight），优先判定为 BUSY。
-    busy = bool(
-        data.get("busy")
-        or data.get("active_jobs")
-        or data.get("in_flight")
-        or data.get("running")
-    )
-    if busy:
+    if (
+        "ready" not in data
+        or "jobs_queued" not in data
+        or "jobs_in_progress" not in data
+    ):
+        print("ERROR")
+        sys.exit(1)
+    ready = data["ready"]
+    queued = data["jobs_queued"]
+    in_progress = data["jobs_in_progress"]
+    # 严格校验类型：ready 必须为 bool，两个任务计数必须为非负 int（排除 bool）。
+    if type(ready) is not bool:
+        print("ERROR")
+        sys.exit(1)
+    if type(queued) is not int or queued < 0:
+        print("ERROR")
+        sys.exit(1)
+    if type(in_progress) is not int or in_progress < 0:
+        print("ERROR")
+        sys.exit(1)
+    if queued > 0 or in_progress > 0:
         print("BUSY")
         sys.exit(0)
-    ready = data.get("ready")
     if ready is True:
         print("READY")
         sys.exit(0)
-    if ready is False:
-        print("STARTING")
-        sys.exit(0)
-    print("ERROR")
-    sys.exit(1)
+    print("STARTING")
+    sys.exit(0)
 except Exception:
     print("ERROR")
     sys.exit(1)
 PY
 }
 
-# 若存在 gpu-arbiter，检查其是否正在处理 ComfyUI 或 LLM 任务。
+comfy_endpoint_state() {
+  if ! unit_is_active "$COMFY_UNIT"; then
+    echo "STOPPED"
+    return 0
+  fi
+  if ! curl -fsS --max-time 2 "$COMFY_URL/system_stats" >/dev/null 2>&1; then
+    echo "ERROR"
+    return 0
+  fi
+  local counts running pending
+  if counts="$(query_comfy_queue_counts)"; then
+    read -r running pending <<<"$counts"
+    if (( running > 0 || pending > 0 )); then
+      echo "BUSY"
+      return 0
+    fi
+    echo "READY"
+    return 0
+  fi
+  echo "ERROR"
+}
+
+tela_endpoint_state() {
+  if ! unit_is_active "$TELA_UNIT"; then
+    echo "STOPPED"
+    return 0
+  fi
+  local state
+  state="$(query_tela_health_state || true)"
+  echo "${state:-ERROR}"
+}
+
+# 若存在 gpu-arbiter，检查其是否正在处理 ComfyUI/LLM 任务或正在交接。
 check_arbiter_idle() {
   if ! unit_is_active "$ARBITER_UNIT"; then
     return 0
@@ -167,6 +209,8 @@ try:
     d = json.loads(sys.argv[1])
     active = (
         bool(d.get("comfy_active"))
+        or bool(d.get("handoff"))
+        or d.get("owner") == "comfy_unloading"
         or int(d.get("llm_active", 0)) > 0
         or int(d.get("comfy_waiting", 0)) > 0
         or int(d.get("llm_waiting", 0)) > 0
@@ -184,68 +228,79 @@ except Exception as exc:
     sys.exit(1)
 PY
   )"; then
-    log_err "unit=$ARBITER_UNIT phase=precheck arbiter busy or unreadable ($verdict); pause dispatch or use --force"
+    if (( FORCE )) && [[ "$verdict" == BUSY* ]]; then
+      log_info "unit=$ARBITER_UNIT phase=precheck overriding BUSY due to --force ($verdict)"
+      return 0
+    fi
+    log_err "unit=$ARBITER_UNIT phase=precheck arbiter busy or unreadable ($verdict)"
     return 1
   fi
   return 0
 }
 
-# 停止 ComfyUI 前确认其队列为空且仲裁器空闲。
+# R2-03: 白名单空闲检查——仅允许 STOPPED 或 READY 放行；ERROR/STARTING 始终中止。
 ensure_comfy_idle() {
-  if (( FORCE )); then
-    return 0
-  fi
   check_arbiter_idle || return 1
-  if ! unit_is_active "$COMFY_UNIT"; then
-    return 0
-  fi
-  local counts running pending
-  if ! counts="$(query_comfy_queue_counts)"; then
-    log_err "unit=$COMFY_UNIT phase=precheck unable to query $COMFY_URL/queue while service is active; aborting to protect running jobs"
-    return 1
-  fi
-  read -r running pending <<<"$counts"
-  if (( running > 0 || pending > 0 )); then
-    log_err "unit=$COMFY_UNIT phase=precheck ComfyUI queue busy (running=$running, pending=$pending); aborting switch"
-    return 1
-  fi
+  local st
+  st="$(comfy_endpoint_state)"
+  case "$st" in
+    STOPPED|READY)
+      return 0
+      ;;
+    BUSY)
+      if (( FORCE )); then
+        log_info "unit=$COMFY_UNIT phase=precheck overriding BUSY due to --force"
+        return 0
+      fi
+      log_err "unit=$COMFY_UNIT phase=precheck ComfyUI is BUSY; aborting"
+      return 1
+      ;;
+    *)
+      log_err "unit=$COMFY_UNIT phase=precheck ComfyUI state=$st (cannot confirm idle); aborting"
+      return 1
+      ;;
+  esac
 }
 
-# 停止 tela-serve 前确认其不处于繁忙态且 ComfyUI 无在途 Tela 任务。
 ensure_tela_idle() {
-  if (( FORCE )); then
-    return 0
-  fi
   check_arbiter_idle || return 1
-  if unit_is_active "$COMFY_UNIT"; then
-    local counts running pending
-    if ! counts="$(query_comfy_queue_counts)"; then
-      log_err "unit=$COMFY_UNIT phase=precheck unable to verify ComfyUI queue before stopping $TELA_UNIT"
+  local st
+  st="$(tela_endpoint_state)"
+  case "$st" in
+    STOPPED|READY)
+      return 0
+      ;;
+    BUSY)
+      if (( FORCE )); then
+        log_info "unit=$TELA_UNIT phase=precheck overriding BUSY due to --force"
+        return 0
+      fi
+      log_err "unit=$TELA_UNIT phase=precheck tela-serve is BUSY; aborting"
       return 1
-    fi
-    read -r running pending <<<"$counts"
-    if (( running > 0 || pending > 0 )); then
-      log_err "unit=$COMFY_UNIT phase=precheck ComfyUI queue busy (running=$running, pending=$pending); aborting tela stop"
+      ;;
+    *)
+      log_err "unit=$TELA_UNIT phase=precheck tela-serve state=$st (cannot confirm idle); aborting"
       return 1
-    fi
-  fi
-  if ! unit_is_active "$TELA_UNIT"; then
-    return 0
-  fi
-  local state
-  state="$(query_tela_health_state || true)"
-  if [[ "$state" == "BUSY" ]]; then
-    log_err "unit=$TELA_UNIT phase=precheck tela-serve reports BUSY; aborting stop"
-    return 1
-  fi
+      ;;
+  esac
 }
 
-# 释放 tela 显存：require_up=1 时要求服务可达且返回 2xx，否则报错返回非零。
+ensure_all_running_idle() {
+  ensure_comfy_idle || return 1
+  ensure_tela_idle || return 1
+}
+
 free_tela() {
   local require_up="${1:-0}"
-  if ! unit_is_active "$TELA_UNIT" && (( require_up == 0 )); then
-    log_info "unit=$TELA_UNIT phase=free skipped (service stopped)"
+  local st
+  st="$(tela_endpoint_state)"
+  if [[ "$st" == "STOPPED" ]] && (( require_up == 0 )); then
+    log_info "unit=$TELA_UNIT phase=free skipped (STOPPED)"
     return 0
+  fi
+  if [[ "$st" != "READY" ]]; then
+    log_err "unit=$TELA_UNIT phase=free blocked because state=$st"
+    return 1
   fi
   if curl -fsS --max-time 5 -X POST "$TELA_URL/free" >/dev/null 2>&1; then
     log_info "unit=$TELA_UNIT phase=free tela VRAM freed ($TELA_URL/free)"
@@ -255,33 +310,44 @@ free_tela() {
   return 1
 }
 
-# 释放 ComfyUI 显存：require_up=1 时要求服务可达且返回 2xx，否则报错返回非零。
 free_comfy() {
   local require_up="${1:-0}"
-  if ! unit_is_active "$COMFY_UNIT" && (( require_up == 0 )); then
-    log_info "unit=$COMFY_UNIT phase=free skipped (service stopped)"
+  local st
+  st="$(comfy_endpoint_state)"
+  if [[ "$st" == "STOPPED" ]] && (( require_up == 0 )); then
+    log_info "unit=$COMFY_UNIT phase=free skipped (STOPPED)"
     return 0
   fi
-  if curl -fsS --max-time 5 -X POST "$COMFY_URL/free" \
+  if [[ "$st" != "READY" ]]; then
+    log_err "unit=$COMFY_UNIT phase=free blocked because state=$st"
+    return 1
+  fi
+  if ! curl -fsS --max-time 5 -X POST "$COMFY_URL/free" \
       -H "Content-Type: application/json" \
       -d '{"unload_models":true,"free_memory":true}' >/dev/null 2>&1; then
-    log_info "unit=$COMFY_UNIT phase=free ComfyUI VRAM freed ($COMFY_URL/free)"
-    return 0
+    log_err "unit=$COMFY_UNIT phase=free POST $COMFY_URL/free failed"
+    return 1
   fi
-  log_err "unit=$COMFY_UNIT phase=free POST $COMFY_URL/free failed"
-  return 1
+  # /free 返回 200 仅表示工作线程收到标志，短暂停顿后复核接口与队列可用。
+  sleep 1
+  if [[ "$(comfy_endpoint_state)" != "READY" ]]; then
+    log_err "unit=$COMFY_UNIT phase=free post-free state not READY"
+    return 1
+  fi
+  log_info "unit=$COMFY_UNIT phase=free ComfyUI VRAM release confirmed ($COMFY_URL/free)"
 }
 
 wait_comfy_ready() {
   local tries="${1:-$READY_TIMEOUT_SEC}"
   for _ in $(seq 1 "$tries"); do
-    if curl -fsS --max-time 2 "$COMFY_URL/system_stats" >/dev/null 2>&1; then
+    if curl -fsS --max-time 2 "$COMFY_URL/system_stats" >/dev/null 2>&1 \
+        && query_comfy_queue_counts >/dev/null 2>&1; then
       log_info "unit=$COMFY_UNIT phase=ready ComfyUI READY ($COMFY_URL)"
       return 0
     fi
     sleep 1
   done
-  log_err "unit=$COMFY_UNIT phase=ready ComfyUI did not become READY at $COMFY_URL within ${tries}s"
+  log_err "unit=$COMFY_UNIT phase=ready ComfyUI did not become READY (/system_stats & /queue) within ${tries}s"
   return 1
 }
 
@@ -290,46 +356,42 @@ wait_tela_ready() {
   for _ in $(seq 1 "$tries"); do
     local state
     state="$(query_tela_health_state || true)"
-    if [[ "$state" == "READY" || "$state" == "BUSY" ]]; then
-      log_info "unit=$TELA_UNIT phase=ready tela-serve $state ($TELA_URL/health)"
+    if [[ "$state" == "READY" ]]; then
+      log_info "unit=$TELA_UNIT phase=ready tela-serve READY ($TELA_URL/health)"
       return 0
     fi
     sleep 1
   done
-  log_err "unit=$TELA_UNIT phase=ready tela-serve did not become READY (ready=true) at $TELA_URL within ${tries}s"
+  log_err "unit=$TELA_UNIT phase=ready tela-serve did not become READY (ready=true, jobs=0) within ${tries}s"
   return 1
 }
 
-comfy_endpoint_state() {
-  if ! unit_is_active "$COMFY_UNIT"; then
-    echo "STOPPED"
-    return 0
+# R2-08: 共存模式强制确认 ComfyUI 已加载 TelaVideoRender 与 TelaFreeVRAM 薄节点。
+verify_comfy_tela_nodes() {
+  local r1 r2
+  if ! r1="$(curl -fsS --max-time 5 "$COMFY_URL/object_info/TelaVideoRender" 2>/dev/null)" \
+      || ! r2="$(curl -fsS --max-time 5 "$COMFY_URL/object_info/TelaFreeVRAM" 2>/dev/null)"; then
+    log_err "unit=$COMFY_UNIT phase=verify failed to query /object_info for Tela thin nodes"
+    return 1
   fi
-  if ! curl -fsS --max-time 2 "$COMFY_URL/system_stats" >/dev/null 2>&1; then
-    echo "STARTING"
-    return 0
-  fi
-  local counts running pending
-  if counts="$(query_comfy_queue_counts)"; then
-    read -r running pending <<<"$counts"
-    if (( running > 0 || pending > 0 )); then
-      echo "BUSY (running=$running, pending=$pending)"
-      return 0
-    fi
-    echo "READY"
-    return 0
-  fi
-  echo "ERROR"
-}
+  if ! python3 - "$r1" "$r2" <<'PY'
+import json
+import sys
 
-tela_endpoint_state() {
-  if ! unit_is_active "$TELA_UNIT"; then
-    echo "STOPPED"
-    return 0
+try:
+    d1 = json.loads(sys.argv[1])
+    d2 = json.loads(sys.argv[2])
+    if "TelaVideoRender" in d1 and "TelaFreeVRAM" in d2:
+        sys.exit(0)
+except Exception:
+    pass
+sys.exit(1)
+PY
+  then
+    log_err "unit=$COMFY_UNIT phase=verify TelaVideoRender or TelaFreeVRAM missing in /object_info"
+    return 1
   fi
-  local state
-  state="$(query_tela_health_state || true)"
-  echo "${state:-ERROR}"
+  log_info "unit=$COMFY_UNIT phase=verify TelaVideoRender & TelaFreeVRAM loaded"
 }
 
 show_status() {
@@ -353,7 +415,6 @@ show_status() {
   nvidia-smi --query-gpu=name,memory.used,memory.total,utilization.gpu --format=csv,noheader 2>/dev/null || true
 }
 
-# 解析参数（支持 --force 位于命令前后）。
 cmd=""
 for arg in "$@"; do
   case "$arg" in
@@ -381,7 +442,7 @@ cmd="${cmd:-status}"
 
 case "$cmd" in
   comfyui)
-    ensure_tela_idle
+    ensure_all_running_idle
     free_tela 0
     stop_unit_safely "$TELA_UNIT"
     start_unit_safely "$COMFY_UNIT"
@@ -389,7 +450,7 @@ case "$cmd" in
     show_status
     ;;
   tela)
-    ensure_comfy_idle
+    ensure_all_running_idle
     free_comfy 0
     stop_unit_safely "$COMFY_UNIT"
     start_unit_safely "$TELA_UNIT"
@@ -397,16 +458,24 @@ case "$cmd" in
     show_status
     ;;
   both)
-    start_unit_safely "$TELA_UNIT"
-    start_unit_safely "$COMFY_UNIT"
+    # R2-06: 先检查已运行服务与仲裁器空闲，有任务时绝不先行启动另一引擎。
+    ensure_all_running_idle
+    if ! unit_is_active "$TELA_UNIT"; then
+      start_unit_safely "$TELA_UNIT"
+    fi
     wait_tela_ready "$READY_TIMEOUT_SEC"
-    # 确认 tela 就绪后，仅在队列空闲时预释放 tela 显存，超时则已在上面退出。
-    ensure_tela_idle
+    ensure_all_running_idle
     free_tela 1
+    if ! unit_is_active "$COMFY_UNIT"; then
+      start_unit_safely "$COMFY_UNIT"
+    fi
     wait_comfy_ready "$READY_TIMEOUT_SEC"
+    verify_comfy_tela_nodes
     show_status
     ;;
   free)
+    # R2-08: 手动释放同样复用空闲检查与仲裁器保护。
+    ensure_all_running_idle
     rc=0
     if unit_is_active "$TELA_UNIT"; then
       free_tela 1 || rc=1

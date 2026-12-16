@@ -197,21 +197,62 @@ class GPUArbiter:
             if resp.status != 200 or await resp.json() != {"unloaded": lease}:
                 raise ValueError(f"Hook did not confirm unload (HTTP {resp.status})")
 
+    @staticmethod
+    def _is_connection_refused(exc: BaseException) -> bool:
+        """判断异常是否明确为连接被拒绝（表示 tela-serve 未运行）。"""
+        if isinstance(exc, ConnectionRefusedError):
+            return True
+        if isinstance(exc, aiohttp.ClientConnectorError):
+            os_err = getattr(exc, "os_error", None)
+            if isinstance(os_err, ConnectionRefusedError):
+                return True
+            if isinstance(os_err, OSError) and getattr(os_err, "winerror", None) == 10061:
+                return True
+        return False
+
     async def _free_tela_best_effort(self):
+        """在切换给 LLM 前释放 tela-serve 显存。
+
+        - 连接被拒绝：tela-serve 未运行，视为纯原生/无 Tela 模式放行；
+        - 返回非 200、超时或其他异常：限次重试，仍失败则抛出异常阻止把 GPU 交给 LLM。
+        """
         if not TELA_UPSTREAM:
             return
-        try:
-            async with self.session.post(
-                f"{TELA_UPSTREAM}/free",
-                timeout=aiohttp.ClientTimeout(total=5),
-            ) as resp:
-                if resp.status == 200:
-                    log.info("Released tela VRAM via %s/free", TELA_UPSTREAM)
-                else:
-                    log.warning("tela /free returned HTTP %d", resp.status)
-        except Exception:
-            # tela-serve is optional; ignore when not running.
-            pass
+        max_attempts = 2
+        last_error = None
+        for attempt in range(1, max_attempts + 1):
+            try:
+                async with self.session.post(
+                    f"{TELA_UPSTREAM}/free",
+                    timeout=aiohttp.ClientTimeout(total=5, connect=3),
+                ) as resp:
+                    if resp.status == 200:
+                        log.info("Released tela VRAM via %s/free", TELA_UPSTREAM)
+                        return
+                    last_error = RuntimeError(f"tela /free returned HTTP {resp.status}")
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                if self._is_connection_refused(exc):
+                    log.debug(
+                        "tela-serve not reachable at %s (skipping /free)", TELA_UPSTREAM
+                    )
+                    return
+                last_error = exc
+
+            log.warning(
+                "tela /free attempt %d/%d failed (%s): %s",
+                attempt,
+                max_attempts,
+                TELA_UPSTREAM,
+                last_error,
+            )
+            if attempt < max_attempts:
+                await asyncio.sleep(0.2)
+
+        raise RuntimeError(
+            f"tela /free failed after {max_attempts} attempts: {last_error}"
+        )
 
     # ---------------- LLM side ----------------
 

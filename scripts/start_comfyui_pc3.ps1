@@ -1,6 +1,7 @@
-﻿# PC3 标准 ComfyUI 启动脚本（使用整合包内置 Python，仅监听 127.0.0.1:8188）
+# PC3 标准 ComfyUI 启动脚本（使用整合包内置 Python，仅监听 127.0.0.1:8188）
 param(
     [switch]$Background,
+    [switch]$RequireTelaNodes,
     [string]$ConfigPath = ""
 )
 
@@ -10,6 +11,16 @@ $ErrorActionPreference = "Stop"
 $cfg = Get-Pc3Config -ConfigPath $ConfigPath
 Assert-Pc3Paths -Config $cfg
 Show-Pc3Resources -Config $cfg
+
+$existing = Resolve-OwnedEngineProcess -Config $cfg -Engine "comfyui"
+if ($existing.Status -eq "AMBIGUOUS") {
+    Write-Error "[comfyui] $($existing.Reason)"
+    exit 1
+}
+if ($existing.Status -eq "OWNED") {
+    Write-Error "[comfyui] 目标实例已在运行 (PID=$($existing.Pid))，拒绝重复启动。"
+    exit 1
+}
 
 $argsList = @(
     "main.py",
@@ -30,32 +41,32 @@ if (-not $Background) {
 
 Write-Host "[comfyui] 后台启动 ComfyUI ($($cfg.ComfyUrl))..." -ForegroundColor Cyan
 $proc = Start-Process -FilePath $cfg.PythonExe -ArgumentList $argsList -WorkingDirectory $cfg.ComfyDir -PassThru -WindowStyle Minimized
+Save-Pc3ProcessRecord -Engine "comfyui" -ProcessId $proc.Id -ExecutablePath $cfg.PythonExe -Port ([int]$cfg.ComfyPort)
 
 $deadline = (Get-Date).AddSeconds([int]$cfg.ReadyTimeoutSec)
 while ((Get-Date) -lt $deadline) {
     if ($proc.HasExited) {
+        Remove-Pc3ProcessRecord -Engine "comfyui"
         Write-Error "[comfyui] 进程提前退出，退出码：$($proc.ExitCode)"
         exit 1
     }
-    $st = Get-ComfyEndpointStatus -ComfyUrl $cfg.ComfyUrl
+    $st = Get-ComfyEndpointStatus -Config $cfg
     if ($st.State -eq "READY" -or $st.State -eq "BUSY") {
         Write-Host "[comfyui] 接口已就绪 (PID=$($proc.Id), State=$($st.State))" -ForegroundColor Green
-        # 校验 Tela 薄节点是否已加载。
-        try {
-            $objInfo = Invoke-RestMethod -Uri "$($cfg.ComfyUrl)/object_info/TelaVideoRender" -Method Get -TimeoutSec 5
-            $freeInfo = Invoke-RestMethod -Uri "$($cfg.ComfyUrl)/object_info/TelaFreeVRAM" -Method Get -TimeoutSec 5
-            if ($objInfo.TelaVideoRender -and $freeInfo.TelaFreeVRAM) {
-                Write-Host "[comfyui] 已确认加载 TelaVideoRender 与 TelaFreeVRAM 薄节点" -ForegroundColor Green
-            } else {
-                Write-Warning "[comfyui] /object_info 未返回完整的 Tela 薄节点定义"
-            }
-        } catch {
-            Write-Warning "[comfyui] 校验 Tela 薄节点失败：$($_.Exception.Message)"
+        $coex = Test-ComfyCoexistenceReady -Config $cfg
+        if ($coex.Ok) {
+            Write-Host "[comfyui] 已确认加载 TelaVideoRender、TelaFreeVRAM 薄节点与 tela_vram_handoff Hook" -ForegroundColor Green
+            exit 0
         }
+        if ($RequireTelaNodes) {
+            Write-Error "[comfyui] 共存模式就绪校验失败：$($coex.Reason)"
+            exit 1
+        }
+        Write-Warning "[comfyui] 提示：$($coex.Reason)"
         exit 0
     }
     Start-Sleep -Seconds 1
 }
 
-Write-Error "[comfyui] 在 $($cfg.ReadyTimeoutSec)s 内未就绪 ($($cfg.ComfyUrl)/system_stats)"
+Write-Error "[comfyui] 在 $($cfg.ReadyTimeoutSec)s 内未就绪 ($($cfg.ComfyUrl)/system_stats & /queue)"
 exit 1

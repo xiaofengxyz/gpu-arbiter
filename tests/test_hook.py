@@ -228,3 +228,45 @@ class HookTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(self.a.comfy_active)
         self.assertEqual(self.a.owner, 'none')
         self.assertFalse(self.a.comfy_has_models)
+
+    async def test_r2_04_tela_free_500_skips_native_render_and_releases_lease(self):
+        """R2-04: 共存模式下 tela /free 返回 500 时，跳过原生渲染并释放租约。"""
+        tela_app = web.Application()
+
+        async def handle_free_500(request):
+            return web.json_response({"error": "busy"}, status=500)
+
+        tela_app.router.add_post('/free', handle_free_500)
+        tela_server = await self.enterAsyncContext(TestServer(tela_app))
+        self.hook.TELA_URL = str(tela_server.make_url('/')).rstrip('/')
+
+        native_prompt = {"1": {"class_type": "UNETLoader", "inputs": {}}}
+        with self.assertLogs('gpu_arbiter_hook', level='ERROR'):
+            run = await self.hook.execute(self.executor, native_prompt, 'n-500')
+
+        self.assertFalse(run.success)
+        self.hook._original.assert_not_awaited()
+        self.assertFalse(self.hook._running)
+        self.assertFalse(self.a.comfy_active)
+        self.assertEqual(self.a.owner, 'none')
+
+    async def test_r2_07_failed_run_compatible_without_prompt_run_class(self):
+        """R2-07: 无 execution.PromptRun（如 ComfyUI 0.30.2）时写入执行器实例失败状态。"""
+        self.a._unload_all_llm_models.side_effect = TimeoutError()
+        exec_030 = SimpleNamespace(
+            server=SimpleNamespace(client_id=None),
+            success=True,
+            history_result={"outputs": {"old": 1}, "meta": {}},
+            status_messages=[],
+        )
+        exec_030.add_message = lambda ev, data, broadcast=False: exec_030.status_messages.append((ev, data))
+
+        with patch.object(self.hook, 'execution', SimpleNamespace(PromptExecutor=self.executor)):
+            with self.assertLogs('gpu_arbiter_hook', level='ERROR'):
+                ret = await self.hook.execute(exec_030, {}, 'p-030', {"client_id": "c-1"})
+
+        self.assertIsNone(ret)
+        self.assertFalse(exec_030.success)
+        self.assertEqual(exec_030.history_result, {"outputs": {}, "meta": {}})
+        self.assertEqual(exec_030.status_messages[0][0], "execution_error")
+        self.assertEqual(exec_030.server.client_id, "c-1")

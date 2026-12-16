@@ -191,6 +191,127 @@ class TelaVramHandoffTests(unittest.TestCase):
         # 再次调用 _install_hook 应返回 None，不重复包装。
         self.assertIsNone(mod2._install_hook())
 
+    def test_r2_04_tela_free_failure_blocks_and_recovers(self):
+        """R2-04: 共存模式下 tela /free 500 应重试并阻断原生推理，恢复后继续。"""
+        calls = []
+
+        class Comfy30Executor:
+            def __init__(self):
+                self.success = True
+                self.history_result = {"outputs": {"old": 1}, "meta": {}}
+                self.status_messages = []
+
+            def add_message(self, event, data, broadcast=False):
+                self.status_messages.append((event, data))
+
+            def execute(self, prompt, prompt_id, extra_data=None, execute_outputs=None):
+                return asyncio.run(
+                    self.execute_async(prompt, prompt_id, extra_data, execute_outputs)
+                )
+
+            async def execute_async(
+                self, prompt, prompt_id, extra_data=None, execute_outputs=None
+            ):
+                calls.append(prompt_id)
+                self.success = True
+                self.history_result = {"outputs": {prompt_id: True}, "meta": {}}
+                return None
+
+        # 1. 持续返回 500：原执行器调用次数必须为 0，旧输出被清空，不抛异常杀线程。
+        self.tela.status = 500
+        _load_handoff_module(Comfy30Executor, self.mm, self.tela.url)
+        executor = Comfy30Executor()
+        native_prompt = {"1": {"class_type": "UNETLoader", "inputs": {}}}
+
+        with self.assertLogs("tela_vram_handoff", level="ERROR"):
+            executor.execute(native_prompt, "fail-500")
+
+        self.assertEqual(calls, [])
+        self.assertFalse(executor.success)
+        self.assertEqual(executor.history_result, {"outputs": {}, "meta": {}})
+        self.assertEqual(executor.status_messages[0][0], "execution_error")
+
+        # 2. 恢复 200 后，下一条任务正常完成。
+        self.tela.status = 200
+        executor.execute(native_prompt, "ok-after-500")
+        self.assertEqual(calls, ["ok-after-500"])
+        self.assertTrue(executor.success)
+        self.assertEqual(
+            executor.history_result, {"outputs": {"ok-after-500": True}, "meta": {}}
+        )
+
+    def test_r2_05_unload_exception_does_not_kill_worker_sync_and_async(self):
+        """R2-05: 预卸载抛异常时记录失败、清空旧输出并允许下一条任务继续执行。"""
+        # 1. 异步入口（ComfyUI 0.30.2）
+        async_calls = []
+
+        class AsyncComfyExecutor:
+            def __init__(self):
+                self.success = True
+                self.history_result = {"outputs": {"stale": "yes"}, "meta": {}}
+                self.status_messages = []
+
+            def add_message(self, event, data, broadcast=False):
+                self.status_messages.append((event, data))
+
+            def execute(self, prompt, prompt_id, extra_data=None, execute_outputs=None):
+                return asyncio.run(
+                    self.execute_async(prompt, prompt_id, extra_data, execute_outputs)
+                )
+
+            async def execute_async(
+                self, prompt, prompt_id, extra_data=None, execute_outputs=None
+            ):
+                async_calls.append(prompt_id)
+                self.success = True
+                self.history_result = {"outputs": {prompt_id: "ok"}, "meta": {}}
+
+        self.mm.unload_all_models.side_effect = [RuntimeError("cuda busy"), None]
+        _load_handoff_module(AsyncComfyExecutor, self.mm, self.tela.url)
+        exec_async = AsyncComfyExecutor()
+        tela_prompt = {"1": {"class_type": "TelaVideoRender", "inputs": {}}}
+
+        with self.assertLogs("tela_vram_handoff", level="ERROR"):
+            exec_async.execute(tela_prompt, "t-fail")
+        self.assertEqual(async_calls, [])
+        self.assertFalse(exec_async.success)
+        self.assertEqual(exec_async.history_result, {"outputs": {}, "meta": {}})
+
+        exec_async.execute(tela_prompt, "t-ok")
+        self.assertEqual(async_calls, ["t-ok"])
+        self.assertTrue(exec_async.success)
+
+        # 2. 纯同步入口
+        sync_calls = []
+
+        class SyncComfyExecutor:
+            def __init__(self):
+                self.success = True
+                self.history_result = {"outputs": {"stale": "yes"}, "meta": {}}
+                self.status_messages = []
+
+            def add_message(self, event, data, broadcast=False):
+                self.status_messages.append((event, data))
+
+            def execute(self, prompt, prompt_id, extra_data=None, execute_outputs=None):
+                sync_calls.append(prompt_id)
+                self.success = True
+                self.history_result = {"outputs": {prompt_id: "ok"}, "meta": {}}
+
+        self.mm.unload_all_models.side_effect = [RuntimeError("cuda busy"), None]
+        _load_handoff_module(SyncComfyExecutor, self.mm, self.tela.url)
+        exec_sync = SyncComfyExecutor()
+
+        with self.assertLogs("tela_vram_handoff", level="ERROR"):
+            exec_sync.execute(tela_prompt, "s-fail")
+        self.assertEqual(sync_calls, [])
+        self.assertFalse(exec_sync.success)
+        self.assertEqual(exec_sync.history_result, {"outputs": {}, "meta": {}})
+
+        exec_sync.execute(tela_prompt, "s-ok")
+        self.assertEqual(sync_calls, ["s-ok"])
+        self.assertTrue(exec_sync.success)
+
 
 if __name__ == "__main__":
     unittest.main()

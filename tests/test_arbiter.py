@@ -23,6 +23,7 @@ class Scheduling(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
         self.session = MagicMock()
         self.session.get.return_value = models('unloaded')
+        self.enterContext(patch.object(arbiter, 'TELA_UPSTREAM', ''))
         self.a = arbiter.GPUArbiter(self.session)
 
     async def test_list_failure(self):
@@ -62,6 +63,28 @@ class Scheduling(unittest.IsolatedAsyncioTestCase):
             await asyncio.wait_for(task, 1)
         self.assertEqual(self.a.comfy_waiting, 0)
         self.assertFalse(self.a.comfy_active)
+
+    async def test_tela_free_500_blocks_llm_until_recovered(self):
+        """R2-04: 共存模式下 tela /free 返回 500 时禁止授权 LLM，恢复 200 后成功。"""
+        with patch.object(arbiter, 'TELA_UPSTREAM', 'http://127.0.0.1:8080'):
+            self.session.post.return_value = reply({}, 500)
+            with self.assertRaises(web.HTTPServiceUnavailable):
+                await self.a.acquire_llm()
+            self.assertEqual(self.a.llm_active, 0)
+            self.assertNotEqual(self.a.owner, 'llm')
+
+            self.session.post.return_value = reply({'ok': True}, 200)
+            await self.a.acquire_llm()
+            self.assertEqual(self.a.owner, 'llm')
+            self.assertEqual(self.a.llm_active, 1)
+
+    async def test_tela_connection_refused_allows_llm(self):
+        """R2-04: tela 未运行（连接被拒绝）时视为纯原生模式，允许授权 LLM。"""
+        with patch.object(arbiter, 'TELA_UPSTREAM', 'http://127.0.0.1:8080'):
+            self.session.post.side_effect = ConnectionRefusedError()
+            await self.a.acquire_llm()
+            self.assertEqual(self.a.owner, 'llm')
+            self.assertEqual(self.a.llm_active, 1)
 
     @patch.object(arbiter, 'LLM_GRACE_SECONDS', 0)
     async def test_zero_grace(self):

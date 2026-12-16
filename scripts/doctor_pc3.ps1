@@ -1,4 +1,4 @@
-﻿# PC3 本机部署健康自检脚本（环境、路径、模型、薄节点/Hook、内存磁盘与 Spill 残留）
+# PC3 本机部署健康自检脚本（环境、路径、模型、薄节点/Hook、内存磁盘与 Spill 残留）
 param(
     [string]$ConfigPath = ""
 )
@@ -58,10 +58,10 @@ if (Test-Path -LiteralPath $cfg.SpillDir) {
 
 # 5. 检查本地服务在线状态
 Write-Host "`n=== 在线状态检查 ===" -ForegroundColor Cyan
-$comfy = Get-ComfyEndpointStatus -ComfyUrl $cfg.ComfyUrl
-$tela = Get-TelaEndpointStatus -TelaUrl $cfg.TelaUrl
+$comfy = Get-ComfyEndpointStatus -Config $cfg
+$tela = Get-TelaEndpointStatus -Config $cfg
 Write-Host ("  ComfyUI ({0}): {1} (running={2}, pending={3})" -f $cfg.ComfyUrl, $comfy.State, $comfy.Running, $comfy.Pending)
-Write-Host ("  tela    ({0}): {1}" -f $cfg.TelaUrl, $tela.State)
+Write-Host ("  tela    ({0}): {1} (queued={2}, in_progress={3})" -f $cfg.TelaUrl, $tela.State, $tela.Queued, $tela.InProgress)
 
 if ($failed) {
     exit 1

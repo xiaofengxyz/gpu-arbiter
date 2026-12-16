@@ -3,14 +3,11 @@
 核心职责：
 1. 当 ComfyUI 即将执行包含 TelaVideoRender / TelaImageRender 的工作流时，
    先卸载 ComfyUI 驻留在 GPU 上的原生模型，把完整显存预算让给 tela-serve。
-2. 当 ComfyUI 即将执行原生工作流时，向 tela-serve 发送 POST /free（尽力释放），
-   使 tela-serve 在约 0.5 秒内归还显存，避免与原生模型争抢显存导致 OOM。
-
-入口兼容性说明：
-- 新版 ComfyUI（如 0.30.2）中 PromptExecutor.execute 是同步包装器，内部通过
-  asyncio.run() 调用 execute_async()。若存在协程方法 execute_async，本 Hook
-  只包装 execute_async 并保留同步 execute 不变，避免返回未等待的协程。
-- 若仅存在 execute，则按其是否为协程函数分别使用异步或同步包装器。
+2. 当 ComfyUI 即将执行原生工作流时，向 tela-serve 发送 POST /free：
+   - 若连接被拒绝（tela-serve 未运行），视为纯原生模式正常放行；
+   - 若共存模式下返回非 200 或超时，进行有限次重试，仍失败则阻断本次推理，防止 OOM。
+3. 预交接发生异常时，按当前 ComfyUI 执行器接口记录失败结果并清空旧输出，
+   避免异常冒泡终止工作线程（兼容 PromptRun 与 0.30.2 实例属性两种接口）。
 """
 
 import asyncio
@@ -18,11 +15,12 @@ import gc
 import inspect
 import logging
 import os
+import time
 import urllib.error
 import urllib.request
 
-import comfy.model_management as mm
-import execution
+import comfy.model_management as mm  # type: ignore[import-not-found]
+import execution  # type: ignore[import-not-found]
 
 # ComfyUI 自定义节点注册占位字典（本模块仅作为执行 Hook，不暴露 UI 节点）。
 NODE_CLASS_MAPPINGS = {}
@@ -32,8 +30,9 @@ log = logging.getLogger("tela_vram_handoff")
 TELA_URL = os.environ.get("TELA_UPSTREAM", "http://127.0.0.1:8080").rstrip("/")
 TELA_RENDER_NODES = frozenset({"TelaVideoRender", "TelaImageRender"})
 
-# 仅允许向本机或显式配置的 Tela 上游发送释放请求，默认 5 秒超时防止阻塞队列。
 _TELA_FREE_TIMEOUT_SEC = 5
+_TELA_FREE_MAX_ATTEMPTS = 2
+_TELA_FREE_RETRY_DELAY_SEC = 0.2
 
 
 def _uses_tela(prompt) -> bool:
@@ -54,33 +53,100 @@ def _unload_comfy() -> None:
     log.info("Unloaded ComfyUI GPU models before tela-serve render")
 
 
-def _free_tela() -> None:
-    """向 tela-serve 发送 POST /free 请求释放显存（阻塞 I/O）。
+def _is_connection_refused(exc: BaseException) -> bool:
+    """判断网络异常是否明确为连接被拒绝（表示 tela-serve 未启动）。"""
+    if isinstance(exc, ConnectionRefusedError):
+        return True
+    if isinstance(exc, urllib.error.URLError):
+        reason = exc.reason
+        if isinstance(reason, ConnectionRefusedError):
+            return True
+        if isinstance(reason, OSError) and getattr(reason, "winerror", None) == 10061:
+            return True
+    return False
 
-    注意：
-    - 当 tela-serve 未启动（连接被拒绝）时属于纯原生模式正常现象，仅记录 debug 日志。
-    - 当返回非 200 状态码或发生超时等异常时记录 warning，便于排查共存模式下的释放失败。
+
+def _free_tela() -> None:
+    """向 tela-serve 发送 POST /free 释放显存（阻塞 I/O）。
+
+    - 连接被拒绝：视为纯原生模式（tela-serve 未运行），静默放行。
+    - 非 200 响应、超时或其他异常：视为共存模式释放失败，重试后仍失败则抛出 RuntimeError。
     """
     if not TELA_URL:
         return
-    req = urllib.request.Request(f"{TELA_URL}/free", data=b"", method="POST")
-    try:
-        with urllib.request.urlopen(req, timeout=_TELA_FREE_TIMEOUT_SEC) as resp:
-            if resp.status == 200:
-                log.info(
-                    "Parked tela-serve VRAM via %s/free before native ComfyUI run",
-                    TELA_URL,
+
+    last_error = None
+    for attempt in range(1, _TELA_FREE_MAX_ATTEMPTS + 1):
+        req = urllib.request.Request(f"{TELA_URL}/free", data=b"", method="POST")
+        try:
+            with urllib.request.urlopen(req, timeout=_TELA_FREE_TIMEOUT_SEC) as resp:
+                if resp.status == 200:
+                    log.info(
+                        "Parked tela-serve VRAM via %s/free before native ComfyUI run",
+                        TELA_URL,
+                    )
+                    return
+                last_error = RuntimeError(f"tela /free returned HTTP {resp.status}")
+        except urllib.error.HTTPError as exc:
+            last_error = RuntimeError(f"tela /free returned HTTP {exc.code}")
+        except Exception as exc:
+            if _is_connection_refused(exc):
+                log.debug(
+                    "tela-serve not reachable at %s (native-only mode)", TELA_URL
                 )
-            else:
-                log.warning("tela /free returned HTTP %d", resp.status)
-    except urllib.error.URLError as exc:
-        if isinstance(exc.reason, ConnectionRefusedError):
-            # tela-serve 未运行时忽略，支持纯原生 ComfyUI 模式。
-            log.debug("tela-serve not reachable at %s (native-only mode)", TELA_URL)
-        else:
-            log.warning("tela /free request failed (%s): %s", TELA_URL, exc)
-    except Exception as exc:
-        log.warning("tela /free unexpected error (%s): %s", TELA_URL, exc)
+                return
+            last_error = exc
+
+        log.warning(
+            "tela /free attempt %d/%d failed (%s): %s",
+            attempt,
+            _TELA_FREE_MAX_ATTEMPTS,
+            TELA_URL,
+            last_error,
+        )
+        if attempt < _TELA_FREE_MAX_ATTEMPTS:
+            time.sleep(_TELA_FREE_RETRY_DELAY_SEC)
+
+    raise RuntimeError(f"tela /free failed after {_TELA_FREE_MAX_ATTEMPTS} attempts: {last_error}")
+
+
+def _record_handoff_failure(executor, prompt_id, extra_data, exc):
+    """按当前 ComfyUI 执行器接口记录预交接失败并清空旧输出，保护工作线程不退出。"""
+    extra_data = {} if not isinstance(extra_data, dict) else extra_data
+    err_payload = {
+        "prompt_id": prompt_id,
+        "node_id": None,
+        "node_type": "TelaVramHandoff",
+        "exception_type": type(exc).__name__,
+        "exception_message": str(exc),
+        "executed": [],
+        "traceback": [],
+        "current_inputs": {},
+        "current_outputs": [],
+    }
+
+    prompt_run_cls = getattr(execution, "PromptRun", None)
+    if callable(prompt_run_cls):
+        run = prompt_run_cls(prompt_id, extra_data.get("client_id"))
+        run.success = False
+        run.history_result = {"outputs": {}, "meta": {}}
+        if callable(getattr(executor, "add_message", None)):
+            executor.add_message(run, "execution_error", err_payload, broadcast=False)
+        return run
+
+    # 兼容 ComfyUI 0.30.2 等无 PromptRun 类的版本：由执行器实例直接保存结果状态。
+    server_inst = getattr(executor, "server", None)
+    if server_inst is not None:
+        server_inst.client_id = extra_data.get("client_id")
+    executor.status_messages = []
+    executor.success = False
+    executor.history_result = {"outputs": {}, "meta": {}}
+    add_message = getattr(executor, "add_message", None)
+    if callable(add_message):
+        add_message("execution_error", err_payload, broadcast=False)
+    else:
+        executor.status_messages.append(("execution_error", err_payload))
+    return None
 
 
 def _prepare_handoff_sync(prompt) -> None:
@@ -123,7 +189,13 @@ def _install_hook() -> str | None:
         async def _wrapped_execute_async(
             self, prompt, prompt_id, extra_data=None, execute_outputs=None
         ):
-            await _prepare_handoff_async(prompt)
+            try:
+                await _prepare_handoff_async(prompt)
+            except Exception as exc:
+                log.error(
+                    "VRAM pre-handoff failed for prompt %s: %s", prompt_id, exc
+                )
+                return _record_handoff_failure(self, prompt_id, extra_data, exc)
             return await original_async(
                 self,
                 prompt,
@@ -149,7 +221,13 @@ def _install_hook() -> str | None:
             async def _wrapped_async_execute(
                 self, prompt, prompt_id, extra_data=None, execute_outputs=None
             ):
-                await _prepare_handoff_async(prompt)
+                try:
+                    await _prepare_handoff_async(prompt)
+                except Exception as exc:
+                    log.error(
+                        "VRAM pre-handoff failed for prompt %s: %s", prompt_id, exc
+                    )
+                    return _record_handoff_failure(self, prompt_id, extra_data, exc)
                 return await original_execute(
                     self,
                     prompt,
@@ -170,7 +248,13 @@ def _install_hook() -> str | None:
         def _wrapped_sync_execute(
             self, prompt, prompt_id, extra_data=None, execute_outputs=None
         ):
-            _prepare_handoff_sync(prompt)
+            try:
+                _prepare_handoff_sync(prompt)
+            except Exception as exc:
+                log.error(
+                    "VRAM pre-handoff failed for prompt %s: %s", prompt_id, exc
+                )
+                return _record_handoff_failure(self, prompt_id, extra_data, exc)
             return original_execute(
                 self,
                 prompt,

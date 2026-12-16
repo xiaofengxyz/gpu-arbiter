@@ -5,12 +5,12 @@ import logging
 import os
 import time
 
-import aiohttp
-from aiohttp import web
-import comfy.model_management as mm
-import execution
-import server
-import torch
+import aiohttp  # type: ignore[import-not-found]
+from aiohttp import web  # type: ignore[import-not-found]
+import comfy.model_management as mm  # type: ignore[import-not-found]
+import execution  # type: ignore[import-not-found]
+import server  # type: ignore[import-not-found]
+import torch  # type: ignore[import-not-found]
 
 NODE_CLASS_MAPPINGS = {}
 NODE_DISPLAY_NAME_MAPPINGS = {}
@@ -47,21 +47,63 @@ def _uses_tela(prompt):
     )
 
 
+def _is_connection_refused(exc: BaseException) -> bool:
+    """判断 aiohttp 异常是否明确为连接被拒绝（表示 tela-serve 未运行）。"""
+    if isinstance(exc, ConnectionRefusedError):
+        return True
+    if isinstance(exc, aiohttp.ClientConnectorError):
+        os_err = getattr(exc, "os_error", None)
+        if isinstance(os_err, ConnectionRefusedError):
+            return True
+        if isinstance(os_err, OSError) and getattr(os_err, "winerror", None) == 10061:
+            return True
+    return False
+
+
 async def _free_tela(session):
+    """向 tela-serve 发送 POST /free 释放显存。
+
+    - 连接被拒绝：纯原生模式（tela-serve 未运行），静默放行。
+    - 非 200 / 超时 / 其他异常：共存模式下释放失败，有限次重试后抛出 RuntimeError。
+    """
     if not TELA_URL:
         return
-    try:
-        async with session.post(
-            f"{TELA_URL}/free",
-            timeout=aiohttp.ClientTimeout(total=5, connect=2),
-        ) as resp:
-            if resp.status == 200:
-                log.info("Released tela VRAM via %s/free before native ComfyUI run", TELA_URL)
-            else:
-                log.warning("tela /free returned HTTP %d", resp.status)
-    except Exception:
-        # tela-serve is optional; ignore when not running.
-        pass
+    max_attempts = 2
+    last_error = None
+    for attempt in range(1, max_attempts + 1):
+        try:
+            async with session.post(
+                f"{TELA_URL}/free",
+                timeout=aiohttp.ClientTimeout(total=5, connect=3),
+            ) as resp:
+                if resp.status == 200:
+                    log.info(
+                        "Released tela VRAM via %s/free before native ComfyUI run",
+                        TELA_URL,
+                    )
+                    return
+                last_error = RuntimeError(f"tela /free returned HTTP {resp.status}")
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            if _is_connection_refused(exc):
+                log.debug("tela-serve not reachable at %s (native-only mode)", TELA_URL)
+                return
+            last_error = exc
+
+        log.warning(
+            "tela /free attempt %d/%d failed (%s): %s",
+            attempt,
+            max_attempts,
+            TELA_URL,
+            last_error,
+        )
+        if attempt < max_attempts:
+            await asyncio.sleep(0.2)
+
+    raise RuntimeError(
+        f"tela /free failed after {max_attempts} attempts: {last_error}"
+    )
 
 
 async def _free_warm(lease):
@@ -148,27 +190,41 @@ async def _finish(session, payload, has_more):
 
 
 def _build_failed_run(executor, prompt_id, extra_data, exc):
-    """构造失败的 PromptRun 并记录执行错误，供工作线程安全结束当前队列项。"""
-    run = execution.PromptRun(prompt_id, extra_data.get("client_id"))
-    run.success = False
-    run.history_result = {"outputs": {}, "meta": {}}
-    executor.add_message(
-        run,
-        "execution_error",
-        {
-            "prompt_id": prompt_id,
-            "node_id": None,
-            "node_type": "GPUArbiter",
-            "exception_type": "GPUUnavailable",
-            "exception_message": str(exc),
-            "executed": [],
-            "traceback": [],
-            "current_inputs": {},
-            "current_outputs": [],
-        },
-        broadcast=False,
-    )
-    return run
+    """构造失败任务并记录执行错误，同时兼容 PromptRun 与 0.30.2 实例属性两种接口。"""
+    extra_data = {} if not isinstance(extra_data, dict) else extra_data
+    err_payload = {
+        "prompt_id": prompt_id,
+        "node_id": None,
+        "node_type": "GPUArbiter",
+        "exception_type": "GPUUnavailable",
+        "exception_message": str(exc),
+        "executed": [],
+        "traceback": [],
+        "current_inputs": {},
+        "current_outputs": [],
+    }
+    prompt_run_cls = getattr(execution, "PromptRun", None)
+    if callable(prompt_run_cls):
+        run = prompt_run_cls(prompt_id, extra_data.get("client_id"))
+        run.success = False
+        run.history_result = {"outputs": {}, "meta": {}}
+        if callable(getattr(executor, "add_message", None)):
+            executor.add_message(run, "execution_error", err_payload, broadcast=False)
+        return run
+
+    # 兼容 ComfyUI 0.30.2 等无 PromptRun 类的版本：直接在执行器实例上写入失败状态。
+    server_inst = getattr(executor, "server", None)
+    if server_inst is not None:
+        server_inst.client_id = extra_data.get("client_id")
+    executor.status_messages = []
+    executor.success = False
+    executor.history_result = {"outputs": {}, "meta": {}}
+    add_message = getattr(executor, "add_message", None)
+    if callable(add_message):
+        add_message("execution_error", err_payload, broadcast=False)
+    else:
+        executor.status_messages.append(("execution_error", err_payload))
+    return None
 
 
 async def execute(self, prompt, prompt_id, extra_data=None, execute_outputs=None):
