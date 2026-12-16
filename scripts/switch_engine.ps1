@@ -1,4 +1,4 @@
-# PC3 Windows 引擎切换脚本，与 Linux switch_engine.sh 语义对齐：
+﻿# PC3 Windows 引擎切换脚本，与 Linux switch_engine.sh 语义对齐：
 # 支持 comfyui | tela | both | free | status，提供队列繁忙保护与非零失败退出码。
 param(
     [Parameter(Position = 0)]

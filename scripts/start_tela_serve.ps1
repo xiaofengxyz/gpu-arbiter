@@ -1,4 +1,4 @@
-# PC3 标准 tela serve 启动脚本（RTX 4060 sm_89，离线模式 + 就绪轮询）
+﻿# PC3 标准 tela serve 启动脚本（RTX 4060 sm_89，离线模式 + 就绪轮询）
 param(
     [switch]$Background,
     [string]$ConfigPath = ""

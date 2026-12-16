@@ -1,4 +1,4 @@
-# PC3 Windows 运维脚本共享函数库（兼容 Windows PowerShell 5.1）
+﻿# PC3 Windows 运维脚本共享函数库（兼容 Windows PowerShell 5.1）
 # 提供统一配置加载、关键路径强校验、系统资源自检以及引擎 HTTP 状态探测。
 
 Set-StrictMode -Version Latest

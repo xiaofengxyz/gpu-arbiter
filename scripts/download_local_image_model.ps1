@@ -1,4 +1,4 @@
-# 下载 8GB 显存友好且可商用的 SDXL Lightning 生图模型到 PC3 共享模型目录
+﻿# 下载 8GB 显存友好且可商用的 SDXL Lightning 生图模型到 PC3 共享模型目录
 # 复用 deploy/windows/pc3.config.psd1，校验外接盘与模型目录存在性，不再硬编码 D 盘旧路径。
 param(
     [string]$ConfigPath = ""

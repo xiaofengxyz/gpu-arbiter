@@ -1,4 +1,4 @@
-# PC3（Windows 11 · RTX 4060 Laptop 8GB · sm_89）统一本地配置模板
+﻿# PC3（Windows 11 · RTX 4060 Laptop 8GB · sm_89）统一本地配置模板
 # 如需自定义路径，请复制为同目录下的 pc3.config.psd1（受脚本优先加载）。
 @{
     # 整合包根目录（注意 workplcae 为本机真实目录名）

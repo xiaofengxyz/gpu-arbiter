@@ -1,4 +1,4 @@
-# PC3 标准 ComfyUI 启动脚本（使用整合包内置 Python，仅监听 127.0.0.1:8188）
+﻿# PC3 标准 ComfyUI 启动脚本（使用整合包内置 Python，仅监听 127.0.0.1:8188）
 param(
     [switch]$Background,
     [string]$ConfigPath = ""

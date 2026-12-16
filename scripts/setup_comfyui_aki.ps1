@@ -1,4 +1,4 @@
-# ComfyUI-aki-v3.2 安全安装/修复脚本（PC3 RTX 4060 8GB）
+﻿# ComfyUI-aki-v3.2 安全安装/修复脚本（PC3 RTX 4060 8GB）
 # 复用 deploy/windows/pc3.config.psd1 统一路径配置，避免误创建 D 盘第二套目录或覆盖已有 YAML。
 param(
     [string]$Password = "",
