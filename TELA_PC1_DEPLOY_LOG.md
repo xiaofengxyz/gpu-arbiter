@@ -122,6 +122,21 @@ systemctl --user restart gpu-arbiter.service comfyui.service
 
 测试结束后整卡空闲显存回落至 `1113 MiB / 8151 MiB`。
 
+### 4.3 对齐 PC3 参数后的四路 FL2VA ↔ Ref2VA 自动切换实测（2026-12-16 晚）
+
+参考 [TELA_PC3_DEPLOY_LOG.md](TELA_PC3_DEPLOY_LOG.md) 将 `scripts/start_tela_serve.sh` 默认参数升级对齐为 `--quant vae-video-enc=fp16 --quant vae-video-dec=int8:bf16 --sampler res_multistep --steps 14`（Blackwell `sm_120` 保持 `--quant text=auto` 自动命中 `nvfp4_awq`）。
+
+在 `both` 共存模式下，通过同一 ComfyUI 入口（`127.0.0.1:8188`）连续提交 4 条任务（`480×864` · `73` 帧 · `6` 步 · `res_multistep` · `example.png` 参考图/首帧输入）：
+
+| 顺序 | 引擎与模型 | 切换机制 | 端到端耗时 | 峰值显存 | 结束后显存 | 输出体积 |
+| :-: | :--- | :--- | :---: | :---: | :---: | :---: |
+| 1 | `tela` 薄节点 → `ref2va` | `TelaVideoRender.model=ref2va` + `int8:bf16` + `TelaFreeVRAM` | **`41.19 s`** *(DiT 29.1s / VAE 3.7s)* | `6508 MiB` | `1064 MiB` | `1.2 MB` |
+| 2 | `tela` 薄节点 → `fl2va` | 同进程零重启热切换（`PID` 不变）+ `int8:bf16` + `TelaFreeVRAM` | **`51.06 s`** *(DiT 29.2s / VAE 5.5s)* | `6457 MiB` | `1045 MiB` | `1.3 MB` |
+| 3 | ComfyUI 原生 → `ref2va` | `gpu_arbiter_hook` 自动 `/free` `tela` + `UNETLoader(ref2va)` | `105.11 s` | `7445 MiB` | `1045 MiB` | `1.7 MB` |
+| 4 | ComfyUI 原生 → `fl2va` | 原生 ComfyUI 自动切换 `UNETLoader(fl2va)` | `102.12 s` | `7503 MiB` | `1039 MiB` | `1.6 MB` |
+
+四路连续切换全部 `0 OOM`，日志确认 `tela` 解码精度已升级为 `ViT3DDecoder prec=int8:bf16`，且 `tela` 端到端耗时约为原生 ComfyUI 的 **2.0–2.5×** 加速。
+
 ---
 
 ## 五、 实际使用中动态选择 ComfyUI / `tela` 的可行性与建议
