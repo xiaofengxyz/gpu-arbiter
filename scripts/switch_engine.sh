@@ -190,7 +190,8 @@ tela_endpoint_state() {
   echo "${state:-ERROR}"
 }
 
-# 若存在 gpu-arbiter，检查其是否正在处理 ComfyUI/LLM 任务或正在交接。
+# R3-04: 按 arbiter.py status_dict() 严格校验必需字段、类型与合法状态。
+# 对 comfy_error、comfy_unloading、awaiting_sync、awaiting_ack、handoff 及响应不完整一律返回 ERROR（禁止 --force 绕过）。
 check_arbiter_idle() {
   if ! unit_is_active "$ARBITER_UNIT"; then
     return 0
@@ -200,42 +201,80 @@ check_arbiter_idle() {
     log_err "unit=$ARBITER_UNIT phase=precheck cannot read $ARBITER_URL/arbiter/status"
     return 1
   fi
-  local verdict
-  if ! verdict="$(python3 - "$body" <<'PY'
+  local verdict rc=0
+  verdict="$(python3 - "$body" <<'PY'
 import json
 import sys
 
 try:
     d = json.loads(sys.argv[1])
-    active = (
-        bool(d.get("comfy_active"))
-        or bool(d.get("handoff"))
-        or d.get("owner") == "comfy_unloading"
-        or int(d.get("llm_active", 0)) > 0
-        or int(d.get("comfy_waiting", 0)) > 0
-        or int(d.get("llm_waiting", 0)) > 0
-    )
-    if active:
+    if not isinstance(d, dict):
+        print("ERROR non_dict_response")
+        sys.exit(1)
+
+    req_bools = ("comfy_active", "comfy_has_models", "handoff", "awaiting_ack", "awaiting_sync")
+    req_ints = ("llm_active", "llm_waiting", "comfy_waiting")
+    if "owner" not in d or not isinstance(d["owner"], str):
+        print("ERROR missing_or_invalid_owner")
+        sys.exit(1)
+    for k in req_bools:
+        if k not in d or type(d[k]) is not bool:
+            print(f"ERROR missing_or_invalid_bool_{k}")
+            sys.exit(1)
+    for k in req_ints:
+        if k not in d or type(d[k]) is not int or d[k] < 0:
+            print(f"ERROR missing_or_invalid_int_{k}")
+            sys.exit(1)
+
+    owner = d["owner"]
+    valid_owners = {"none", "llm", "comfy", "comfy_unloading", "comfy_error"}
+    if owner not in valid_owners:
+        print(f"ERROR unknown_owner={owner}")
+        sys.exit(1)
+
+    # 异常或未同步状态严禁 --force 绕过。
+    if (
+        owner in ("comfy_error", "comfy_unloading")
+        or d["awaiting_sync"]
+        or d["awaiting_ack"]
+        or d["handoff"]
+    ):
         print(
-            f"BUSY owner={d.get('owner')} comfy_active={d.get('comfy_active')} "
-            f"llm_active={d.get('llm_active')} comfy_waiting={d.get('comfy_waiting')} "
-            f"llm_waiting={d.get('llm_waiting')}"
+            f"ERROR owner={owner} awaiting_sync={d['awaiting_sync']} "
+            f"awaiting_ack={d['awaiting_ack']} handoff={d['handoff']} "
+            f"comfy_has_models={d['comfy_has_models']}"
+        )
+        sys.exit(1)
+
+    if (
+        d["comfy_active"]
+        or d["llm_active"] > 0
+        or d["comfy_waiting"] > 0
+        or d["llm_waiting"] > 0
+    ):
+        print(
+            f"BUSY owner={owner} comfy_active={d['comfy_active']} "
+            f"llm_active={d['llm_active']} comfy_waiting={d['comfy_waiting']} "
+            f"llm_waiting={d['llm_waiting']}"
         )
         sys.exit(2)
+
     print("IDLE")
 except Exception as exc:
-    print(f"PARSE_ERROR {exc}")
+    print(f"ERROR parse_failed={exc}")
     sys.exit(1)
 PY
-  )"; then
-    if (( FORCE )) && [[ "$verdict" == BUSY* ]]; then
-      log_info "unit=$ARBITER_UNIT phase=precheck overriding BUSY due to --force ($verdict)"
-      return 0
-    fi
-    log_err "unit=$ARBITER_UNIT phase=precheck arbiter busy or unreadable ($verdict)"
-    return 1
+  )" || rc=$?
+
+  if (( rc == 0 )); then
+    return 0
   fi
-  return 0
+  if (( rc == 2 )) && (( FORCE )) && [[ "$verdict" == BUSY* ]]; then
+    log_info "unit=$ARBITER_UNIT phase=precheck overriding BUSY due to --force ($verdict)"
+    return 0
+  fi
+  log_err "unit=$ARBITER_UNIT phase=precheck arbiter not idle or unhealthy ($verdict)"
+  return 1
 }
 
 # R2-03: 白名单空闲检查——仅允许 STOPPED 或 READY 放行；ERROR/STARTING 始终中止。
@@ -310,6 +349,7 @@ free_tela() {
   return 1
 }
 
+# R3-06: 必须获得工作线程同步卸载完成确认（禁止仅凭原生 /free 200 + 队列为空报成功）。
 free_comfy() {
   local require_up="${1:-0}"
   local st
@@ -322,19 +362,85 @@ free_comfy() {
     log_err "unit=$COMFY_UNIT phase=free blocked because state=$st"
     return 1
   fi
-  if ! curl -fsS --max-time 5 -X POST "$COMFY_URL/free" \
-      -H "Content-Type: application/json" \
-      -d '{"unload_models":true,"free_memory":true}' >/dev/null 2>&1; then
-    log_err "unit=$COMFY_UNIT phase=free POST $COMFY_URL/free failed"
+
+  # PC1（带仲裁器）：使用 gpu_arbiter_hook 的同步卸载端点 /gpu_arbiter/free。
+  if unit_is_active "$ARBITER_UNIT"; then
+    local gstate warm
+    if ! gstate="$(curl -fsS --max-time 5 "$COMFY_URL/gpu_arbiter/state" 2>/dev/null)"; then
+      log_err "unit=$COMFY_UNIT phase=free unable to read $COMFY_URL/gpu_arbiter/state"
+      return 1
+    fi
+    if ! warm="$(python3 - "$gstate" <<'PY'
+import json
+import sys
+
+try:
+    d = json.loads(sys.argv[1])
+    if d.get("running") is not False or type(d.get("instance")) is not int:
+        sys.exit(1)
+    w = d.get("warm")
+    print("" if w is None else str(w))
+except Exception:
+    sys.exit(1)
+PY
+    )"; then
+      log_err "unit=$COMFY_UNIT phase=free invalid or busy /gpu_arbiter/state ($gstate)"
+      return 1
+    fi
+    if [[ -z "$warm" ]]; then
+      log_info "unit=$COMFY_UNIT phase=free confirmed no warm ComfyUI models via /gpu_arbiter/state"
+      return 0
+    fi
+    local fresp
+    if ! fresp="$(curl -fsS --max-time 30 -X POST "$COMFY_URL/gpu_arbiter/free" \
+        -H "Content-Type: application/json" \
+        -d "{\"lease_id\":\"$warm\"}" 2>/dev/null)"; then
+      log_err "unit=$COMFY_UNIT phase=free POST $COMFY_URL/gpu_arbiter/free failed"
+      return 1
+    fi
+    if ! python3 - "$fresp" "$warm" <<'PY'
+import json
+import sys
+
+try:
+    d = json.loads(sys.argv[1])
+    if d.get("unloaded") == sys.argv[2]:
+        sys.exit(0)
+except Exception:
+    pass
+sys.exit(1)
+PY
+    then
+      log_err "unit=$COMFY_UNIT phase=free /gpu_arbiter/free did not confirm unload ($fresp)"
+      return 1
+    fi
+    log_info "unit=$COMFY_UNIT phase=free synchronous unload confirmed via /gpu_arbiter/free"
+    return 0
+  fi
+
+  # PC2 独立模式：调用 tela_vram_handoff 的同步卸载确认端点 /tela_vram_handoff/free。
+  local hresp
+  if ! hresp="$(curl -fsS --max-time 30 -X POST "$COMFY_URL/tela_vram_handoff/free" 2>/dev/null)"; then
+    log_err "unit=$COMFY_UNIT phase=free POST $COMFY_URL/tela_vram_handoff/free failed (cannot confirm unload)"
     return 1
   fi
-  # /free 返回 200 仅表示工作线程收到标志，短暂停顿后复核接口与队列可用。
-  sleep 1
-  if [[ "$(comfy_endpoint_state)" != "READY" ]]; then
-    log_err "unit=$COMFY_UNIT phase=free post-free state not READY"
+  if ! python3 - "$hresp" <<'PY'
+import json
+import sys
+
+try:
+    d = json.loads(sys.argv[1])
+    if d.get("ok") is True and d.get("unloaded") is True:
+        sys.exit(0)
+except Exception:
+    pass
+sys.exit(1)
+PY
+  then
+    log_err "unit=$COMFY_UNIT phase=free /tela_vram_handoff/free did not confirm unload ($hresp)"
     return 1
   fi
-  log_info "unit=$COMFY_UNIT phase=free ComfyUI VRAM release confirmed ($COMFY_URL/free)"
+  log_info "unit=$COMFY_UNIT phase=free synchronous unload confirmed via /tela_vram_handoff/free"
 }
 
 wait_comfy_ready() {
@@ -366,7 +472,7 @@ wait_tela_ready() {
   return 1
 }
 
-# R2-08: 共存模式强制确认 ComfyUI 已加载 TelaVideoRender 与 TelaFreeVRAM 薄节点。
+# R2-08 & R3-05: 共存模式强制确认薄节点以及当前进程已实际加载对应 Hook。
 verify_comfy_tela_nodes() {
   local r1 r2
   if ! r1="$(curl -fsS --max-time 5 "$COMFY_URL/object_info/TelaVideoRender" 2>/dev/null)" \
@@ -391,7 +497,57 @@ PY
     log_err "unit=$COMFY_UNIT phase=verify TelaVideoRender or TelaFreeVRAM missing in /object_info"
     return 1
   fi
-  log_info "unit=$COMFY_UNIT phase=verify TelaVideoRender & TelaFreeVRAM loaded"
+
+  # 核实当前运行中的 ComfyUI 进程已加载对应 Hook。
+  if unit_is_active "$ARBITER_UNIT"; then
+    local gstate
+    if ! gstate="$(curl -fsS --max-time 5 "$COMFY_URL/gpu_arbiter/state" 2>/dev/null)"; then
+      log_err "unit=$COMFY_UNIT phase=verify gpu_arbiter_hook not active (/gpu_arbiter/state unavailable)"
+      return 1
+    fi
+    if ! python3 - "$gstate" <<'PY'
+import json
+import sys
+
+try:
+    d = json.loads(sys.argv[1])
+    if type(d.get("instance")) is int and type(d.get("running")) is bool:
+        sys.exit(0)
+except Exception:
+    pass
+sys.exit(1)
+PY
+    then
+      log_err "unit=$COMFY_UNIT phase=verify invalid /gpu_arbiter/state ($gstate)"
+      return 1
+    fi
+    check_arbiter_idle || return 1
+    log_info "unit=$COMFY_UNIT phase=verify thin nodes + gpu_arbiter_hook active"
+    return 0
+  fi
+
+  local hstate
+  if ! hstate="$(curl -fsS --max-time 5 "$COMFY_URL/tela_vram_handoff/state" 2>/dev/null)"; then
+    log_err "unit=$COMFY_UNIT phase=verify tela_vram_handoff not active (/tela_vram_handoff/state unavailable)"
+    return 1
+  fi
+  if ! python3 - "$hstate" <<'PY'
+import json
+import sys
+
+try:
+    d = json.loads(sys.argv[1])
+    if d.get("installed") is True and isinstance(d.get("target"), str) and d.get("target"):
+        sys.exit(0)
+except Exception:
+    pass
+sys.exit(1)
+PY
+  then
+    log_err "unit=$COMFY_UNIT phase=verify tela_vram_handoff did not confirm wrapper ($hstate)"
+    return 1
+  fi
+  log_info "unit=$COMFY_UNIT phase=verify thin nodes + tela_vram_handoff active"
 }
 
 show_status() {
