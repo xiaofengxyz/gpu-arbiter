@@ -8,6 +8,8 @@
 
 远端更新请对照[第二轮复核](TELA_DEPLOY_REVIEW.md#第二轮复核)和[按节点更新与验收](TELA_DEPLOY_REVIEW.md#按节点更新与验收)。PC1 需同步 Hook 安装副本，PC2 需核对软链接和白名单；两台机器均需重启对应服务并单独验收。
 
+最新进度见[第三轮复核](TELA_DEPLOY_REVIEW.md#第三轮复核)和[逐机验收清单](TELA_DEPLOY_REVIEW.md#第三轮逐机验收清单)。`712a0cd` 的 46 项 Python 单测已通过；PC3 仍需修复 PowerShell 5.1 脚本编码和 PowerShell 7 进程启动时间误判，再验收自动切换。
+
 ## 升级到仲裁协议 v2
 
 **Hook 和仲裁器必须配套更新。** 旧 Hook 遇到申请失败仍会继续执行。升级前暂停提交，确认 ComfyUI 队列已清空、没有生成中的 LLM 请求，再停止网关和 ComfyUI。已同步 Hook 的机器可跳过 `install`。仅更新 Python 文件时无需替换 systemd 单元。
