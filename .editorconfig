@@ -1,0 +1,11 @@
+# 统一仓库编码规则，防止 Windows PowerShell 5.1 脚本丢失 UTF-8 BOM（R3-01）。
+root = true
+
+[*]
+charset = utf-8
+end_of_line = lf
+insert_final_newline = true
+
+[*.{ps1,psd1}]
+charset = utf-8-bom
+end_of_line = crlf

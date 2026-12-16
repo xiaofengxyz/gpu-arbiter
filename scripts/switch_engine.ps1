@@ -1,4 +1,4 @@
-# PC3 Windows 引擎切换脚本，与 Linux switch_engine.sh 语义对齐：
+﻿# PC3 Windows 引擎切换脚本，与 Linux switch_engine.sh 语义对齐：
 # 支持 comfyui | tela | both | free | status，具备严格进程归属验证、队列空闲保护与非零退出码。
 param(
     [Parameter(Position = 0)]
@@ -78,6 +78,10 @@ function Invoke-FreeTela {
 }
 
 function Invoke-FreeComfy {
+    <#
+    .SYNOPSIS
+        通过独立 Hook 的同步卸载端点 POST /tela_vram_handoff/free 等待卸载完成并核验无 GPU 模型残留（R3-06）。
+    #>
     param([switch]$RequireUp)
     $st = Get-ComfyEndpointStatus -Config $cfg
     if ($st.State -eq "STOPPED" -and -not $RequireUp) {
@@ -88,17 +92,13 @@ function Invoke-FreeComfy {
         throw "[switch] ERROR: comfyui phase=free blocked because state=$($st.State) ($($st.Reason))"
     }
     try {
-        $body = '{"unload_models":true,"free_memory":true}'
-        $null = Invoke-RestMethod -Uri "$($cfg.ComfyUrl)/free" -Method Post -ContentType "application/json" -Body $body -TimeoutSec 5 -ErrorAction Stop
-        # ComfyUI /free 返回 200 仅表示工作线程收到标志，短轮询确认队列恢复且接口正常。
-        Start-Sleep -Milliseconds 500
-        $after = Get-ComfyEndpointStatus -Config $cfg
-        if ($after.State -ne "READY") {
-            throw "post-free status is $($after.State) ($($after.Reason))"
+        $resp = Invoke-RestMethod -Uri "$($cfg.ComfyUrl)/tela_vram_handoff/free" -Method Post -TimeoutSec 30 -ErrorAction Stop
+        if ($null -eq $resp -or $resp.ok -ne $true -or $resp.unloaded -ne $true) {
+            throw "Hook 未确认显存卸载完成 (response=$($resp | ConvertTo-Json -Compress))"
         }
-        Write-Host "[switch] comfyui phase=free VRAM release confirmed ($($cfg.ComfyUrl)/free)" -ForegroundColor Green
+        Write-Host "[switch] comfyui phase=free synchronous VRAM unload confirmed ($($cfg.ComfyUrl)/tela_vram_handoff/free)" -ForegroundColor Green
     } catch {
-        throw "[switch] ERROR: comfyui phase=free failed: $($_.Exception.Message)"
+        throw "[switch] ERROR: comfyui phase=free failed to confirm unload: $($_.Exception.Message)"
     }
 }
 

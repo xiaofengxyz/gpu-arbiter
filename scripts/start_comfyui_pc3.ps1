@@ -1,4 +1,4 @@
-# PC3 标准 ComfyUI 启动脚本（使用整合包内置 Python，仅监听 127.0.0.1:8188）
+﻿# PC3 标准 ComfyUI 启动脚本（使用整合包内置 Python，仅监听 127.0.0.1:8188）
 param(
     [switch]$Background,
     [switch]$RequireTelaNodes,
@@ -22,22 +22,23 @@ if ($existing.Status -eq "OWNED") {
     exit 1
 }
 
-$argsList = @(
-    "main.py",
-    "--listen", $cfg.ComfyListenHost,
-    "--port", [string]$cfg.ComfyPort
-)
-
 if (-not $Background) {
     Write-Host "[comfyui] 前台启动 ComfyUI ($($cfg.ComfyUrl))..." -ForegroundColor Cyan
     Push-Location -LiteralPath $cfg.ComfyDir
     try {
-        & $cfg.PythonExe @argsList
+        & $cfg.PythonExe $cfg.ComfyMainPy --listen $cfg.ComfyListenHost --port ([string]$cfg.ComfyPort)
         exit $LASTEXITCODE
     } finally {
         Pop-Location
     }
 }
+
+# 后台启动传入带引号的绝对脚本路径，供进程归属校验精确比对（R3-03）。
+$argsList = @(
+    "`"$($cfg.ComfyMainPy)`"",
+    "--listen", $cfg.ComfyListenHost,
+    "--port", [string]$cfg.ComfyPort
+)
 
 Write-Host "[comfyui] 后台启动 ComfyUI ($($cfg.ComfyUrl))..." -ForegroundColor Cyan
 $proc = Start-Process -FilePath $cfg.PythonExe -ArgumentList $argsList -WorkingDirectory $cfg.ComfyDir -PassThru -WindowStyle Minimized

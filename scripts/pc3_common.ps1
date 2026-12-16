@@ -1,4 +1,4 @@
-# PC3 Windows 运维脚本共享函数库（兼容 Windows PowerShell 5.1）
+﻿# PC3 Windows 运维脚本共享函数库（兼容 Windows PowerShell 5.1）
 # 提供统一配置加载、进程归属强校验、精确 HTTP/JSON 状态探测与共存就绪检查。
 
 Set-StrictMode -Version Latest
@@ -144,10 +144,45 @@ function Read-Pc3RuntimeState {
     }
 }
 
+function ConvertTo-UtcTicks {
+    <#
+    .SYNOPSIS
+        将 Int64 Ticks、DateTime（PowerShell 7 反序列化结果）或 ISO 8601 字符串统一转为 UTC Int64 Ticks。
+        无法可靠解析时返回 $null，由调用方拒绝操作（R3-02）。
+    #>
+    param($Value)
+
+    if ($null -eq $Value -or $Value -is [bool]) {
+        return $null
+    }
+    if ($Value -is [int64] -or $Value -is [int] -or $Value -is [uint64] -or $Value -is [uint32]) {
+        $ticks = [int64]$Value
+        if ($ticks -gt 0) { return $ticks }
+        return $null
+    }
+    if ($Value -is [datetime]) {
+        return [int64]$Value.ToUniversalTime().Ticks
+    }
+    if ($Value -is [string]) {
+        $s = $Value.Trim()
+        if (-not $s) { return $null }
+        $parsedLong = [int64]0
+        if ([int64]::TryParse($s, [ref]$parsedLong) -and $parsedLong -gt 0) {
+            return $parsedLong
+        }
+        $parsedDt = [datetime]::MinValue
+        $styles = [System.Globalization.DateTimeStyles]::RoundtripKind
+        if ([datetime]::TryParse($s, [System.Globalization.CultureInfo]::InvariantCulture, $styles, [ref]$parsedDt)) {
+            return [int64]$parsedDt.ToUniversalTime().Ticks
+        }
+    }
+    return $null
+}
+
 function Save-Pc3ProcessRecord {
     <#
     .SYNOPSIS
-        记录由脚本启动的引擎 PID、启动时间、可执行路径和配置端口，供安全停服核对。
+        记录由脚本启动的引擎 PID、UTC Ticks 启动时间、可执行路径和配置端口，供安全停服核对。
     #>
     param(
         [Parameter(Mandatory = $true)][ValidateSet("comfyui", "tela")][string]$Engine,
@@ -158,16 +193,22 @@ function Save-Pc3ProcessRecord {
 
     $proc = Get-Process -Id $ProcessId -ErrorAction SilentlyContinue
     $startUtc = ""
+    $startTicks = [int64]0
     if ($proc) {
-        try { $startUtc = $proc.StartTime.ToUniversalTime().ToString("o") } catch {}
+        try {
+            $dtUtc = $proc.StartTime.ToUniversalTime()
+            $startUtc = $dtUtc.ToString("o")
+            $startTicks = [int64]$dtUtc.Ticks
+        } catch {}
     }
 
     $state = Read-Pc3RuntimeState
     $state[$Engine] = @{
-        pid             = $ProcessId
-        start_time_utc  = $startUtc
-        executable_path = $ExecutablePath
-        port            = $Port
+        pid                  = $ProcessId
+        start_time_utc_ticks = $startTicks
+        start_time_utc       = $startUtc
+        executable_path      = $ExecutablePath
+        port                 = $Port
     }
     $path = Get-Pc3RuntimeStatePath
     $json = $state | ConvertTo-Json -Depth 5
@@ -218,6 +259,142 @@ function Get-ListeningPidsByPort {
     }
 }
 
+function Split-WindowsCommandLine {
+    <#
+    .SYNOPSIS
+        按 Windows 参数规则拆分命令行字符串，正确保留双引号内含空格的路径（R3-03）。
+    #>
+    param([string]$CommandLine)
+
+    $tokens = New-Object System.Collections.Generic.List[string]
+    if (-not $CommandLine) { return @() }
+
+    $current = New-Object System.Text.StringBuilder
+    $inQuotes = $false
+    $len = $CommandLine.Length
+    for ($i = 0; $i -lt $len; $i++) {
+        $ch = $CommandLine[$i]
+        if ($ch -eq '"') {
+            $inQuotes = -not $inQuotes
+        } elseif ([char]::IsWhiteSpace($ch) -and -not $inQuotes) {
+            if ($current.Length -gt 0) {
+                $tokens.Add($current.ToString())
+                $null = $current.Clear()
+            }
+        } else {
+            $null = $current.Append($ch)
+        }
+    }
+    if ($current.Length -gt 0) {
+        $tokens.Add($current.ToString())
+    }
+    return $tokens.ToArray()
+}
+
+function Get-PythonScriptArgument {
+    <#
+    .SYNOPSIS
+        从已分词的 Python 命令行中提取主脚本路径；若为 -m/-c 执行则返回 $null。
+    #>
+    param([string[]]$Tokens)
+
+    if (-not $Tokens -or $Tokens.Count -lt 2) { return $null }
+    $i = 1
+    while ($i -lt $Tokens.Count) {
+        $arg = $Tokens[$i]
+        if ($arg -eq "--") {
+            if ($i + 1 -lt $Tokens.Count) { return $Tokens[$i + 1] }
+            return $null
+        }
+        if ($arg -eq "-m" -or $arg -eq "-c") {
+            return $null
+        }
+        if ($arg -eq "-W" -or $arg -eq "-X" -or $arg -eq "--check-hash-based-pycs") {
+            $i += 2
+            continue
+        }
+        if ($arg.StartsWith("-")) {
+            $i += 1
+            continue
+        }
+        return $arg
+    }
+    return $null
+}
+
+function Test-CommandLineMatchesEngine {
+    <#
+    .SYNOPSIS
+        纯函数：核对可执行路径与命令行是否严格匹配目标引擎实例（便于单元测试与跨版本验证）。
+    #>
+    param(
+        [Parameter(Mandatory = $true)][hashtable]$Config,
+        [Parameter(Mandatory = $true)][ValidateSet("comfyui", "tela")][string]$Engine,
+        [Parameter(Mandatory = $true)][string]$ExecutablePath,
+        [Parameter(Mandatory = $true)][string]$CommandLine,
+        [switch]$AllowRelativeWithTrustedRecord
+    )
+
+    if (-not $ExecutablePath -or -not $CommandLine) {
+        return $false
+    }
+
+    $tokens = @(Split-WindowsCommandLine -CommandLine $CommandLine)
+    if ($tokens.Count -lt 2) {
+        return $false
+    }
+
+    if ($Engine -eq "comfyui") {
+        $expectedExe = [System.IO.Path]::GetFullPath($Config.PythonExe)
+        $actualExe = [System.IO.Path]::GetFullPath($ExecutablePath)
+        if ($actualExe -ine $expectedExe) {
+            return $false
+        }
+        $scriptArg = Get-PythonScriptArgument -Tokens $tokens
+        if (-not $scriptArg) {
+            return $false
+        }
+        if ([System.IO.Path]::IsPathRooted($scriptArg)) {
+            $expectedMain = [System.IO.Path]::GetFullPath($Config.ComfyMainPy)
+            $actualMain = [System.IO.Path]::GetFullPath($scriptArg)
+            return ($actualMain -ieq $expectedMain)
+        }
+        # 相对路径（如 main.py）仅在存在已核验的可信运行记录时才放行，否则判为不可确认。
+        if ($AllowRelativeWithTrustedRecord) {
+            $leaf = [System.IO.Path]::GetFileName($scriptArg)
+            return ($leaf -ieq "main.py")
+        }
+        return $false
+    }
+
+    if ($Engine -eq "tela") {
+        $expectedExe = [System.IO.Path]::GetFullPath($Config.TelaExe)
+        $actualExe = [System.IO.Path]::GetFullPath($ExecutablePath)
+        if ($actualExe -ine $expectedExe) {
+            return $false
+        }
+        $hasServe = $false
+        $listenVal = $null
+        for ($i = 1; $i -lt $tokens.Count; $i++) {
+            if ($tokens[$i] -ieq "serve") { $hasServe = $true }
+            if ($tokens[$i] -ieq "--listen" -and ($i + 1) -lt $tokens.Count) {
+                $listenVal = $tokens[$i + 1]
+            } elseif ($tokens[$i] -like "--listen=*") {
+                $listenVal = $tokens[$i].Substring(9)
+            }
+        }
+        if (-not $hasServe) {
+            return $false
+        }
+        if ($listenVal -and ($listenVal -notmatch ":$($Config.TelaPort)$")) {
+            return $false
+        }
+        return $true
+    }
+
+    return $false
+}
+
 function Test-ProcessMatchesEngine {
     <#
     .SYNOPSIS
@@ -226,66 +403,27 @@ function Test-ProcessMatchesEngine {
     param(
         [Parameter(Mandatory = $true)][hashtable]$Config,
         [Parameter(Mandatory = $true)][ValidateSet("comfyui", "tela")][string]$Engine,
-        [Parameter(Mandatory = $true)][int]$ProcessId
+        [Parameter(Mandatory = $true)][int]$ProcessId,
+        [switch]$AllowRelativeWithTrustedRecord
     )
 
     $cim = Get-CimInstance -ClassName Win32_Process -Filter "ProcessId = $ProcessId" -ErrorAction SilentlyContinue
-    if (-not $cim) {
+    if (-not $cim -or -not $cim.ExecutablePath -or -not $cim.CommandLine) {
         return $false
     }
 
-    $exePath = [string]$cim.ExecutablePath
-    $cmdLine = [string]$cim.CommandLine
-    if (-not $exePath) {
-        return $false
-    }
-
-    if ($Engine -eq "comfyui") {
-        $expectedExe = [System.IO.Path]::GetFullPath($Config.PythonExe)
-        $actualExe = [System.IO.Path]::GetFullPath($exePath)
-        if ($actualExe -ine $expectedExe) {
-            return $false
-        }
-        # 必须包含 main.py，且不能是其他目录的 main.py（若含绝对路径必须指向配置目录）。
-        if ($cmdLine -notmatch '(?i)\bmain\.py\b') {
-            return $false
-        }
-        if ($cmdLine -match '(?i)([A-Z]:\\[^\s"''`]+main\.py)') {
-            $scriptPath = [System.IO.Path]::GetFullPath($Matches[1])
-            $expectedMain = [System.IO.Path]::GetFullPath($Config.ComfyMainPy)
-            if ($scriptPath -ine $expectedMain) {
-                return $false
-            }
-        }
-        return $true
-    }
-
-    if ($Engine -eq "tela") {
-        $expectedExe = [System.IO.Path]::GetFullPath($Config.TelaExe)
-        $actualExe = [System.IO.Path]::GetFullPath($exePath)
-        if ($actualExe -ine $expectedExe) {
-            return $false
-        }
-        if ($cmdLine -notmatch '(?i)\bserve\b') {
-            return $false
-        }
-        # 若命令行显式指定了 --listen，必须匹配配置端口。
-        if ($cmdLine -match '(?i)--listen\s+["'']?([^"''\s]+)["'']?') {
-            $listenVal = $Matches[1]
-            if ($listenVal -notmatch ":$($Config.TelaPort)$") {
-                return $false
-            }
-        }
-        return $true
-    }
-
-    return $false
+    return (Test-CommandLineMatchesEngine `
+        -Config $Config `
+        -Engine $Engine `
+        -ExecutablePath ([string]$cim.ExecutablePath) `
+        -CommandLine ([string]$cim.CommandLine) `
+        -AllowRelativeWithTrustedRecord:$AllowRelativeWithTrustedRecord)
 }
 
 function Resolve-OwnedEngineProcess {
     <#
     .SYNOPSIS
-        结合监听端口、进程全路径与运行时记录，唯一确定目标引擎实例归属。
+        结合监听端口、进程全路径与运行时记录（UTC Ticks），唯一确定目标引擎实例归属。
         返回 Status: NONE | OWNED | AMBIGUOUS。遇到 PID 复用、非本配置实例或多候选时返回 AMBIGUOUS。
     #>
     param(
@@ -305,17 +443,24 @@ function Resolve-OwnedEngineProcess {
         $recordPid = [int]$record.pid
         $proc = Get-Process -Id $recordPid -ErrorAction SilentlyContinue
         if ($proc) {
-            $actualStart = ""
-            try { $actualStart = $proc.StartTime.ToUniversalTime().ToString("o") } catch {}
-            $startMatches = (-not $record.start_time_utc) -or ($actualStart -eq [string]$record.start_time_utc)
-            if (-not $startMatches) {
+            $actualTicks = $null
+            try { $actualTicks = [int64]$proc.StartTime.ToUniversalTime().Ticks } catch {}
+            $rawRecordTime = $null
+            if ($record.PSObject.Properties.Name -contains "start_time_utc_ticks" -and $record.start_time_utc_ticks) {
+                $rawRecordTime = $record.start_time_utc_ticks
+            } elseif ($record.PSObject.Properties.Name -contains "start_time_utc") {
+                $rawRecordTime = $record.start_time_utc
+            }
+            $expectedTicks = ConvertTo-UtcTicks $rawRecordTime
+
+            if ($null -eq $actualTicks -or $null -eq $expectedTicks -or $actualTicks -ne $expectedTicks) {
                 return @{
                     Status = "AMBIGUOUS"
                     Pid    = 0
-                    Reason = "检测到 $Engine 状态记录 PID=$recordPid 启动时间不匹配（疑似 PID 复用），已中止操作"
+                    Reason = "检测到 $Engine 状态记录 PID=$recordPid 启动时间不匹配或无法解析（疑似 PID 复用），已中止操作"
                 }
             }
-            if (Test-ProcessMatchesEngine -Config $Config -Engine $Engine -ProcessId $recordPid) {
+            if (Test-ProcessMatchesEngine -Config $Config -Engine $Engine -ProcessId $recordPid -AllowRelativeWithTrustedRecord) {
                 $recordAliveAndMatched = $true
             } else {
                 return @{
@@ -337,11 +482,12 @@ function Resolve-OwnedEngineProcess {
 
     if ($listeningPids.Count -eq 1) {
         $lpid = [int]$listeningPids[0]
-        if (-not (Test-ProcessMatchesEngine -Config $Config -Engine $Engine -ProcessId $lpid)) {
+        $trustedRecordForListener = ($recordAliveAndMatched -and $recordPid -eq $lpid)
+        if (-not (Test-ProcessMatchesEngine -Config $Config -Engine $Engine -ProcessId $lpid -AllowRelativeWithTrustedRecord:$trustedRecordForListener)) {
             return @{
                 Status = "AMBIGUOUS"
                 Pid    = 0
-                Reason = "端口 $port 正被非本配置 $Engine 进程占用 (PID=$lpid)，拒绝操作"
+                Reason = "端口 $port 正被非本配置 $Engine 进程（或无法确认路径的实例）占用 (PID=$lpid)，拒绝操作"
             }
         }
         if ($recordAliveAndMatched -and $recordPid -ne $lpid) {
@@ -354,7 +500,6 @@ function Resolve-OwnedEngineProcess {
         return @{ Status = "OWNED"; Pid = $lpid; Reason = "verified_by_port_and_path" }
     }
 
-    # 端口尚未监听，但记录的本实例进程正在启动中。
     if ($recordAliveAndMatched) {
         return @{ Status = "OWNED"; Pid = $recordPid; Reason = "verified_by_runtime_record_starting" }
     }
@@ -484,16 +629,12 @@ function Get-TelaEndpointStatus {
 function Test-ComfyCoexistenceReady {
     <#
     .SYNOPSIS
-        验证共存模式下 ComfyUI 已加载 TelaVideoRender、TelaFreeVRAM 薄节点与独立交接 Hook。
+        验证共存模式下当前运行中的 ComfyUI 进程已加载 TelaVideoRender、TelaFreeVRAM 薄节点，
+        且通过 GET /tela_vram_handoff/state 证实独立 Hook 已成功包装执行器（R3-05）。
     #>
     param(
         [Parameter(Mandatory = $true)][hashtable]$Config
     )
-
-    $hookPath = Join-Path $Config.ComfyDir "custom_nodes\tela_vram_handoff\__init__.py"
-    if (-not (Test-Path -LiteralPath $hookPath)) {
-        return @{ Ok = $false; Reason = "未安装独立显存交接 Hook: $hookPath" }
-    }
 
     try {
         $objRender = Invoke-RestMethod -Uri "$($Config.ComfyUrl)/object_info/TelaVideoRender" -Method Get -TimeoutSec 5 -ErrorAction Stop
@@ -501,8 +642,17 @@ function Test-ComfyCoexistenceReady {
         if (-not $objRender.TelaVideoRender -or -not $objFree.TelaFreeVRAM) {
             return @{ Ok = $false; Reason = "/object_info 缺少 TelaVideoRender 或 TelaFreeVRAM 节点定义" }
         }
-        return @{ Ok = $true; Reason = "ok" }
     } catch {
         return @{ Ok = $false; Reason = "校验 Tela 薄节点失败: $($_.Exception.Message)" }
+    }
+
+    try {
+        $hookState = Invoke-RestMethod -Uri "$($Config.ComfyUrl)/tela_vram_handoff/state" -Method Get -TimeoutSec 5 -ErrorAction Stop
+        if ($null -eq $hookState -or ($hookState.installed -ne $true) -or (-not $hookState.target)) {
+            return @{ Ok = $false; Reason = "/tela_vram_handoff/state 未确认 Hook 已包装执行器" }
+        }
+        return @{ Ok = $true; Reason = "ok (target=$($hookState.target), version=$($hookState.version))" }
+    } catch {
+        return @{ Ok = $false; Reason = "当前运行中的 ComfyUI 进程未加载新版 tela_vram_handoff Hook (/tela_vram_handoff/state 不可用): $($_.Exception.Message)" }
     }
 }

@@ -1,4 +1,4 @@
-# PC3 本机部署健康自检脚本（环境、路径、模型、薄节点/Hook、内存磁盘与 Spill 残留）
+﻿# PC3 本机部署健康自检脚本（环境、路径、模型、薄节点/Hook、内存磁盘与 Spill 残留）
 param(
     [string]$ConfigPath = ""
 )
