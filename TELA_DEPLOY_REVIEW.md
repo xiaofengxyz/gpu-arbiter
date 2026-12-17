@@ -297,7 +297,7 @@ PC1 先检查本机 `execution.py` 中的 `PromptRun`、`add_message` 及工作�
 
 | 节点 | 当前状态 | 目标提交 / 实际加载文件或链接 | 重启或重载时间 | 验收结果与证据 |
 | --- | --- | --- | --- | --- |
-| PC1 | 待远端部署 | 待填 | 待填 | 待验证租约、失败恢复和三方交接 |
+| PC1 | 已部署并完成基础联调，待渲染实测 | `91b4031` + `switch_engine.sh` `activating`/孤儿端口加固；已同步 `gpu_arbiter_hook/__init__.py` 副本，`~/.local/bin/switch-engine` 软链指向仓库 | 2026-12-17 17:12–17:13 | 52/52 单测通过；R2-07 已核实本机 `execution.py` 具备 `PromptRun`；`/gpu_arbiter/state` 返回 `instance`、`/arbiter/status` `awaiting_sync=false`、`switch-engine both/free` 校验薄节点、Hook 及同步卸载确认通过；待补做四路切换及 LLM 轮转渲染实测 |
 | PC2 | 待远端部署 | 待填 | 待填 | 待验证执行入口、队列和四路切换 |
 | PC3 | 已核对安装，待运行验收 | Junction 指向本仓库，进程加载版本待核 | 待填 | 自检已运行，渲染与清理待验收 |
 | 云端 | 待远端部署 | 待填 | 待填 | 待验证实际启用的模板和业务入口 |

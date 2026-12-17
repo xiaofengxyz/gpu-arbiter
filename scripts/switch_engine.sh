@@ -44,9 +44,14 @@ log_err() {
   echo "[switch] ERROR: $*" >&2
 }
 
+unit_active_state() {
+  local unit="$1"
+  systemctl --user is-active "$unit" 2>/dev/null || true
+}
+
 unit_is_active() {
   local unit="$1"
-  systemctl --user is-active --quiet "$unit" 2>/dev/null
+  [[ "$(unit_active_state "$unit")" == "active" ]]
 }
 
 unit_exists() {
@@ -159,10 +164,28 @@ PY
 }
 
 comfy_endpoint_state() {
-  if ! unit_is_active "$COMFY_UNIT"; then
-    echo "STOPPED"
-    return 0
-  fi
+  local ustate
+  ustate="$(unit_active_state "$COMFY_UNIT")"
+  case "$ustate" in
+    activating)
+      echo "STARTING"
+      return 0
+      ;;
+    deactivating)
+      echo "BUSY"
+      return 0
+      ;;
+    active)
+      ;;
+    *)
+      if curl -fsS --max-time 2 "$COMFY_URL/system_stats" >/dev/null 2>&1; then
+        echo "ERROR"
+      else
+        echo "STOPPED"
+      fi
+      return 0
+      ;;
+  esac
   if ! curl -fsS --max-time 2 "$COMFY_URL/system_stats" >/dev/null 2>&1; then
     echo "ERROR"
     return 0
@@ -181,10 +204,28 @@ comfy_endpoint_state() {
 }
 
 tela_endpoint_state() {
-  if ! unit_is_active "$TELA_UNIT"; then
-    echo "STOPPED"
-    return 0
-  fi
+  local ustate
+  ustate="$(unit_active_state "$TELA_UNIT")"
+  case "$ustate" in
+    activating)
+      echo "STARTING"
+      return 0
+      ;;
+    deactivating)
+      echo "BUSY"
+      return 0
+      ;;
+    active)
+      ;;
+    *)
+      if curl -fsS --max-time 2 "$TELA_URL/health" >/dev/null 2>&1; then
+        echo "ERROR"
+      else
+        echo "STOPPED"
+      fi
+      return 0
+      ;;
+  esac
   local state
   state="$(query_tela_health_state || true)"
   echo "${state:-ERROR}"
