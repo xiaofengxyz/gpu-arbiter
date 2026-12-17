@@ -298,7 +298,7 @@ PC1 先检查本机 `execution.py` 中的 `PromptRun`、`add_message` 及工作�
 | 节点 | 当前状态 | 目标提交 / 实际加载文件或链接 | 重启或重载时间 | 验收结果与证据 |
 | --- | --- | --- | --- | --- |
 | PC1 | 已部署并完成基础联调，待渲染实测 | `91b4031` + `switch_engine.sh` `activating`/孤儿端口加固；已同步 `gpu_arbiter_hook/__init__.py` 副本，`~/.local/bin/switch-engine` 软链指向仓库 | 2026-12-17 17:12–17:13 | 52/52 单测通过；R2-07 已核实本机 `execution.py` 具备 `PromptRun`；`/gpu_arbiter/state` 返回 `instance`、`/arbiter/status` `awaiting_sync=false`、`switch-engine both/free` 校验薄节点、Hook 及同步卸载确认通过；待补做四路切换及 LLM 轮转渲染实测 |
-| PC2 | 待远端部署 | 待填 | 待填 | 待验证执行入口、队列和四路切换 |
+| PC2 | 已部署并完成四路切换与失败恢复实机验收 | `da9fe7e` + ComfyUI 0.48.2 异步工作循环 `on_change` 唤醒修复；`data/custom_nodes/tela_vram_handoff`、`tela-comfyui` 及 `~/.local/bin/switch-engine` 软链指向仓库，`start.sh` 白名单已含两者 | 2026-12-17 17:31 | 53/53 单测通过（新增 0.48.2 `prompt_worker_loop` 回归）；核实本机 ComfyUI 0.48.2 具备 `PromptRun` 与异步 `execute_async`，重启日志确认仅包装 `execute_async` 且注册 `/tela_vram_handoff/state`、`/free`（`sync_free_supported=true`）；`switch-engine both/free` 校验通过；零重启四路实测通过（原生 FL2VA 70.12s/7569MiB 且渲染中 `/free` 返回 409 → Tela Ref2VA 33.04s/5994MiB → Tela FL2VA 35.04s/5995MiB → 原生 Ref2VA 69.10s/7413MiB，双服务 PID 全程未变，产物位于 `data/output/verify_v3/`）；失败恢复实测通过（原生中途 `/interrupt` 后状态归位 `idle` → 无 `TelaFreeVRAM` 的 Tela 渲染后显存驻留 5917MiB → 原生任务由 Hook 自动停放 Tela 显存后 68.18s 成功完成，空闲 `/free` 返回 200 且显存回落至 923MiB） |
 | PC3 | 已核对安装，待运行验收 | Junction 指向本仓库，进程加载版本待核 | 待填 | 自检已运行，渲染与清理待验收 |
 | 云端 | 待远端部署 | 待填 | 待填 | 待验证实际启用的模板和业务入口 |
 

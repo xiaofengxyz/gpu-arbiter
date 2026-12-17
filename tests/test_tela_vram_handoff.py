@@ -1159,6 +1159,174 @@ class TelaVramHandoffTests(unittest.TestCase):
 
         asyncio.run(_verify())
 
+    def test_r8_01_async_worker_loop_on_change_wakes_deferred_prompt(self):
+        """ComfyUI 0.48+ 异步 prompt_worker_loop 下，卸载期间暂缓的新任务应在卸载完成后立即被唤醒执行。"""
+        from aiohttp import web
+        from aiohttp.test_utils import TestClient, TestServer
+
+        events = []
+        done_prompts = {}
+        done_cond = threading.Condition()
+
+        class AsyncLoopPromptQueue:
+            """模拟 ComfyUI 0.48.2 PromptQueue：on_change 驱动 asyncio.Event + get(timeout=0)。"""
+
+            def __init__(self):
+                self.mutex = threading.RLock()
+                self.not_empty = threading.Condition(self.mutex)
+                self.queue = []
+                self.currently_running = {}
+                self.flags = {}
+                self.on_change = lambda: None
+                self._next_id = 1
+                self.on_set_flag_hook = None
+
+            def put(self, prompt_id, prompt):
+                with self.mutex:
+                    self.queue.append((prompt_id, prompt))
+                    self.not_empty.notify()
+                    self.on_change()
+
+            def get(self, timeout=None):
+                with self.not_empty:
+                    if len(self.queue) == 0:
+                        return None
+                    item = self.queue.pop(0)
+                    item_id = self._next_id
+                    self._next_id += 1
+                    self.currently_running[item_id] = item
+                    return (item, item_id)
+
+            def task_done(self, item_id):
+                with self.mutex:
+                    item = self.currently_running.pop(item_id, None)
+                    self.on_change()
+                if item is not None:
+                    with done_cond:
+                        done_prompts[item[0]] = True
+                        done_cond.notify_all()
+
+            def get_tasks_remaining(self):
+                with self.mutex:
+                    return len(self.queue) + len(self.currently_running)
+
+            def set_flag(self, name, data):
+                with self.mutex:
+                    self.flags[name] = data
+                    if callable(self.on_set_flag_hook):
+                        cb = self.on_set_flag_hook
+                        self.on_set_flag_hook = None
+                        cb()
+                    self.not_empty.notify()
+                    self.on_change()
+
+            def get_flags(self):
+                with self.mutex:
+                    f = dict(self.flags)
+                    self.flags.clear()
+                    return f
+
+        class AsyncLoopExecutor:
+            async def execute_async(
+                self, prompt, prompt_id, extra_data=None, execute_outputs=None
+            ):
+                # 核实 extra_data=None 时包装器会补全为 dict，避免 0.48.2 extra_data.get 报 AttributeError。
+                self.last_extra_data = extra_data
+                events.append(("render", prompt_id))
+                return prompt_id
+
+        pq = AsyncLoopPromptQueue()
+        ps = SimpleNamespace(
+            app=web.Application(), routes=web.RouteTableDef(), prompt_queue=pq
+        )
+        modules = {
+            "execution": SimpleNamespace(PromptExecutor=AsyncLoopExecutor),
+            "comfy": SimpleNamespace(model_management=self.mm),
+            "comfy.model_management": self.mm,
+            "server": SimpleNamespace(PromptServer=SimpleNamespace(instance=ps)),
+        }
+        spec = importlib.util.spec_from_file_location(
+            "tela_vram_handoff_048_loop_test",
+            "comfyui_hook/tela_vram_handoff/__init__.py",
+        )
+        mod = importlib.util.module_from_spec(spec)
+        with patch.dict(sys.modules, modules), patch.dict(
+            "os.environ", {"TELA_UPSTREAM": self.tela.url}
+        ):
+            spec.loader.exec_module(mod)
+        ps.app.add_routes(ps.routes)
+
+        mod._SYNC_UNLOAD_TIMEOUT_SEC = 1.5
+        self.mm.loaded_models.return_value = []
+        self.mm.unload_all_models.side_effect = lambda: events.append(("unload", None))
+
+        executor = AsyncLoopExecutor()
+        native_prompt = {"1": {"class_type": "UNETLoader", "inputs": {}}}
+        stop_worker = threading.Event()
+        worker_ready = threading.Event()
+        worker_loop_ref = [None]
+
+        def _worker_thread():
+            async def _prompt_worker_loop():
+                changed = asyncio.Event()
+                loop = asyncio.get_running_loop()
+                worker_loop_ref[0] = loop
+                pq.on_change = lambda: loop.call_soon_threadsafe(changed.set)
+                worker_ready.set()
+                while not stop_worker.is_set():
+                    queue_item = pq.get(timeout=0)
+                    if queue_item is not None:
+                        (prompt_id, prompt), item_id = queue_item
+                        await executor.execute_async(prompt, prompt_id)
+                        pq.task_done(item_id)
+                        continue
+                    pq.get_flags()
+                    try:
+                        # 模拟 ComfyUI 0.48.2 的长休眠（1000s），若卸载后未触发 on_change 必超时失败。
+                        await asyncio.wait_for(changed.wait(), 1000.0)
+                    except asyncio.TimeoutError:
+                        pass
+                    changed.clear()
+
+            asyncio.run(_prompt_worker_loop())
+
+        wt = threading.Thread(target=_worker_thread, daemon=True)
+        wt.start()
+        self.assertTrue(worker_ready.wait(timeout=2.0))
+
+        def _stop():
+            stop_worker.set()
+            if worker_loop_ref[0] is not None and worker_loop_ref[0].is_running():
+                pq.on_change()
+            wt.join(timeout=2)
+
+        self.addCleanup(_stop)
+
+        def _wait_prompt(pid, timeout=2.0):
+            with done_cond:
+                return done_cond.wait_for(lambda: pid in done_prompts, timeout=timeout)
+
+        async def _verify():
+            async with TestClient(TestServer(ps.app)) as client:
+                # 在 /free 设置唤醒标志的同时抢先入队新任务，验证卸载后立刻唤醒执行而非卡在 1000s wait_for。
+                pq.on_set_flag_hook = lambda: pq.put("deferred-048", native_prompt)
+                resp = await client.post("/tela_vram_handoff/free")
+                self.assertEqual(resp.status, 200)
+                self.assertTrue((await resp.json())["unloaded"])
+
+                self.assertTrue(
+                    await asyncio.to_thread(_wait_prompt, "deferred-048", 2.0),
+                    "deferred prompt stalled in ComfyUI 0.48+ prompt_worker_loop",
+                )
+                self.assertEqual(
+                    events, [("unload", None), ("render", "deferred-048")]
+                )
+                self.assertIsInstance(executor.last_extra_data, dict)
+                self.assertEqual(pq.get_tasks_remaining(), 0)
+                self.assertEqual(mod._phase, "idle")
+
+        asyncio.run(_verify())
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -50,6 +50,7 @@ _state_cond = threading.Condition(_state_lock)
 _phase = "idle"
 _worker_loop = None
 _queue_hook_installed = False
+_hooked_prompt_queue = None
 _pending_unload = None
 
 
@@ -297,7 +298,7 @@ def _install_hook() -> str | None:
                     self,
                     prompt,
                     prompt_id,
-                    extra_data,
+                    {} if extra_data is None else extra_data,
                     [] if execute_outputs is None else execute_outputs,
                 )
             finally:
@@ -333,7 +334,7 @@ def _install_hook() -> str | None:
                         self,
                         prompt,
                         prompt_id,
-                        extra_data,
+                        {} if extra_data is None else extra_data,
                         [] if execute_outputs is None else execute_outputs,
                     )
                 finally:
@@ -364,7 +365,7 @@ def _install_hook() -> str | None:
                     self,
                     prompt,
                     prompt_id,
-                    extra_data,
+                    {} if extra_data is None else extra_data,
                     [] if execute_outputs is None else execute_outputs,
                 )
             finally:
@@ -386,6 +387,26 @@ def _install_hook() -> str | None:
     return None
 
 
+def _notify_queue_if_tasks_pending(prompt_queue=None) -> None:
+    """在 ComfyUI 0.48+ 异步工作循环中，若卸载期间有暂缓的新任务，主动触发 on_change 唤醒循环。"""
+    pq = _hooked_prompt_queue if prompt_queue is None else prompt_queue
+    if pq is None:
+        return
+    on_change = getattr(pq, "on_change", None)
+    if not callable(on_change):
+        return
+    get_rem = getattr(pq, "get_tasks_remaining", None)
+    try:
+        if callable(get_rem) and int(get_rem()) <= 0:
+            return
+    except Exception:
+        pass
+    try:
+        on_change()
+    except Exception:
+        pass
+
+
 def _cancel_pending_unload_request(req: dict) -> bool:
     """在工作线程领取前原子撤销卸载请求并归还 unloading 状态（R6-01 / R7-01）。
 
@@ -394,6 +415,7 @@ def _cancel_pending_unload_request(req: dict) -> bool:
         False 表示已被工作线程领取或已完成，保持由执行方负责最终复位 _phase。
     """
     global _phase, _pending_unload
+    cancelled = False
     with _state_cond:
         if req["state"] == "pending":
             req["state"] = "cancelled"
@@ -406,8 +428,10 @@ def _cancel_pending_unload_request(req: dict) -> bool:
             if ev is not None:
                 # 立即唤醒 to_thread(done.wait)，避免取消后线程池残留空等线程。
                 ev.set()
-            return True
-        return False
+            cancelled = True
+    if cancelled:
+        _notify_queue_if_tasks_pending()
+    return cancelled
 
 
 def _drain_pending_unload_on_worker() -> bool:
@@ -441,18 +465,21 @@ def _drain_pending_unload_on_worker() -> bool:
                 _phase = "idle"
             _state_cond.notify_all()
         req["event"].set()
+        _notify_queue_if_tasks_pending()
     return True
 
 
 def _install_queue_unload_hook(prompt_queue) -> bool:
     """包装 prompt_queue.get 与 get_flags，确保单工作线程下卸载优先且绝不自锁（R4-01 / R6-01 / R7-01 / R8-01）。"""
-    global _queue_hook_installed
+    global _queue_hook_installed, _hooked_prompt_queue
     if prompt_queue is None:
         return False
     orig_get_flags = getattr(prompt_queue, "get_flags", None)
     set_flag = getattr(prompt_queue, "set_flag", None)
     if not callable(orig_get_flags) or not callable(set_flag):
         return False
+
+    _hooked_prompt_queue = prompt_queue
 
     # 1. 包装 get_flags：在工作线程标志处理阶段领取卸载，并剥离 Hook 私有唤醒键。
     if not getattr(orig_get_flags, "_tela_handoff_flags_wrapped", False):
